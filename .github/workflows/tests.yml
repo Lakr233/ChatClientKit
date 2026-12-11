@@ -11,6 +11,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lint & Invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run repository invariant checks
+        run: python3 ./Script/lint.py
+
+      - name: Run lint unit tests
+        run: python3 -m unittest discover -s Script -p 'test_*.py' -v
+
   unit-tests:
     name: Unit Tests
     runs-on: macos-26
@@ -29,7 +42,7 @@ jobs:
       - name: Run unit tests
         run: |
           swift test \
-            --filter 'RemoteCompletionsChatClientUnitTests|RemoteCompletionsChatToolTests|RemoteResponsesClientUnitTests|ToolCallExtraFieldsTests|RequestSanitizerTests|ChatRequestBuilderTests|AppleIntelligenceFunctionTests|AppleIntelligencePromptBuilderTests|AppleIntelligenceToolProxyTests'
+            --filter 'RemoteCompletionsChatClientUnitTests|RemoteCompletionsChatToolTests|RemoteResponsesClientUnitTests|ToolCallExtraFieldsTests|RequestSanitizerTests|ChatRequestBuilderTests|AppleIntelligenceFunctionTests|AppleIntelligencePromptBuilderTests|AppleIntelligenceToolProxyTests|AppleIntelligenceStreamStateTests|AppleIntelligenceJSONSchemaSanitizerTests|AppleIntelligenceToolSchemaDecodingTests|ServerEventTests|ToolDeltaStreamingTests|ParallelToolCallStreamingTests|OpenAICompatibleServerToolCallTests|ToolSchemaStableEncodingTests|AssistantReasoningStrippingTests|ResponsesImageInputEncodingTests|PrivateCloudComputeSupportTests|PrivateCloudComputeIdentityTests|PrivateCloudComputeMappingTests|PrivateCloudComputeToolSkippingTests|MLXChatClientQueueTests|MLXModelCoordinatorTests|MLXLocalModelAPITests|MLXVisionInputTests|ChatClientKitBinaryTests'
 
   integration-tests:
     name: Integration Tests (moonshotai/kimi-k2.5)
