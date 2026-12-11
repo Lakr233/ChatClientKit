@@ -1,37 +1,19 @@
-//
-//  RemoteClientDependencies.swift
-//  ChatClientKit
-//
-//  Shared dependency container for remote chat clients.
-//
-
 import Foundation
 
-public protocol URLSessioning: Sendable {
-    func data(for request: URLRequest) async throws -> (Data, URLResponse)
-}
-
+public protocol URLSessioning: Sendable { func data(for request: URLRequest) async throws -> (Data, URLResponse) }
 extension URLSession: URLSessioning {}
 
-public protocol EventStreamTask: Sendable {
-    func events() -> AsyncStream<EventSource.EventType>
-}
-
-public protocol EventSourceProducing: Sendable {
-    func makeDataTask(for request: URLRequest) -> EventStreamTask
-}
+public protocol EventStreamTask: Sendable { func events() -> AsyncStream<EventSource.EventType> }
+public protocol EventSourceProducing: Sendable { func makeDataTask(for request: URLRequest) -> EventStreamTask }
 
 public struct DefaultEventSourceFactory: EventSourceProducing {
     public func makeDataTask(for request: URLRequest) -> EventStreamTask {
-        let eventSource = EventSource()
-        let dataTask = eventSource.dataTask(for: request)
-        return DefaultEventStreamTask(dataTask: dataTask)
+        DefaultEventStreamTask(dataTask: EventSource().dataTask(for: request))
     }
 }
 
 public struct DefaultEventStreamTask: EventStreamTask, @unchecked Sendable {
     public let dataTask: EventSource.DataTask
-
     public func events() -> AsyncStream<EventSource.EventType> {
         dataTask.events()
     }
@@ -48,30 +30,28 @@ public struct RemoteClientDependencies: Sendable {
 
     public static var live: RemoteClientDependencies {
         .init(
-            session: URLSession.shared,
-            eventSourceFactory: DefaultEventSourceFactory(),
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteCompletionsChatErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
+            session: URLSession.shared, eventSourceFactory: DefaultEventSourceFactory(),
+            responseDecoderFactory: { JSONDecoderWrapper() }, chunkDecoderFactory: { JSONDecoderWrapper() },
+            errorExtractor: RemoteCompletionsChatErrorExtractor(), reasoningParser: CompletionReasoningDecoder(),
             requestSanitizer: RequestSanitizer()
         )
     }
 }
 
-public protocol JSONDecoding: Sendable {
-    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T
-}
+public protocol JSONDecoding: Sendable { func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T }
 
 public struct JSONDecoderWrapper: JSONDecoding {
     public let makeDecoder: @Sendable () -> JSONDecoder
-
     public init(makeDecoder: @escaping @Sendable () -> JSONDecoder = { JSONDecoder() }) {
         self.makeDecoder = makeDecoder
     }
 
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        let decoder = makeDecoder()
-        return try decoder.decode(type, from: data)
+        try makeDecoder().decode(type, from: data)
     }
 }
+
+typealias RemoteChatClientDependencies = RemoteClientDependencies
+typealias RemoteChatErrorExtractor = RemoteCompletionsChatErrorExtractor
+typealias RemoteResponsesErrorExtractor = RemoteResponsesChatErrorExtractor
+typealias RemoteResponsesChatErrorExtractor = RemoteCompletionsChatErrorExtractor

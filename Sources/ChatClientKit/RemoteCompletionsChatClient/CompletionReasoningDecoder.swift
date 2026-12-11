@@ -1,10 +1,3 @@
-//
-//  CompletionReasoningDecoder.swift
-//  ChatClientKit
-//
-//  Created by GPT-5 Codex on 2025/11/10.
-//
-
 import Foundation
 
 public struct CompletionReasoningDecoder: Sendable {
@@ -16,34 +9,18 @@ public struct CompletionReasoningDecoder: Sendable {
         self.endToken = endToken
     }
 
-    public func extractingReasoningContent(
-        from delta: ChatCompletionChunk.Choice.Delta
-    ) -> ChatCompletionChunk.Choice.Delta {
-        guard delta.reasoning?.isEmpty != false,
-              delta.reasoningContent?.isEmpty != false,
+    public func extractingReasoningContent(from delta: ChatCompletionChunk.Choice.Delta) -> ChatCompletionChunk.Choice.Delta {
+        guard delta.reasoning?.isEmpty != false, delta.reasoningContent?.isEmpty != false,
               let content = delta.content,
               let startRange = content.range(of: startToken),
               let endRange = content.range(of: endToken, range: startRange.upperBound ..< content.endIndex)
         else { return delta }
 
-        let reasoningRange = startRange.upperBound ..< endRange.lowerBound
-        let leading = content[..<startRange.lowerBound]
-        let trailing = content[endRange.upperBound...]
-
-        let reasoningContent = content[reasoningRange]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let remainingContent = String(
-            (leading + trailing)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-
+        let reasoning = content[startRange.upperBound ..< endRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        let remaining = (content[..<startRange.lowerBound] + content[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         return ChatCompletionChunk.Choice.Delta(
-            content: remainingContent,
-            reasoning: delta.reasoning,
-            reasoningContent: reasoningContent,
-            role: delta.role,
-            toolCalls: delta.toolCalls,
-            images: delta.images
+            content: remaining, reasoning: delta.reasoning, reasoningContent: reasoning,
+            role: delta.role, toolCalls: delta.toolCalls, images: delta.images
         )
     }
 }
@@ -57,180 +34,112 @@ public struct ReasoningStreamReducer: Sendable {
         self.parser = parser
     }
 
-    public mutating func process(
-        contentSegments: [String],
-        into chunk: inout ChatCompletionChunk
-    ) {
+    public mutating func process(contentSegments: [String], into chunk: inout ChatCompletionChunk) {
         guard !contentSegments.isEmpty else { return }
-        reduceReasoningContent(
-            parser: parser,
-            content: contentSegments,
-            reasoningContent: [],
-            isInsideReasoning: &isInsideReasoningContent,
-            buffer: &contentBuffer,
-            response: &chunk
-        )
+        reduce(contentSegments, into: &chunk)
     }
 
     public mutating func flushRemaining() -> [ChatCompletionChunk] {
         guard !contentBuffer.isEmpty else { return [] }
-
-        var emittedChunks: [ChatCompletionChunk] = []
-
         if isInsideReasoningContent {
-            emittedChunks.append(.init(
-                choices: [.init(delta: .init(reasoningContent: contentBuffer))]
-            ))
+            let remaining = contentBuffer
             contentBuffer = ""
             isInsideReasoningContent = false
-            return emittedChunks
+            return [.single(reasoning: remaining)]
         }
 
+        var emitted: [ChatCompletionChunk] = []
         while !contentBuffer.isEmpty {
-            let pendingBuffer = contentBuffer
+            let pending = contentBuffer
             var response = ChatCompletionChunk(choices: [])
-            reduceReasoningContent(
-                parser: parser,
-                content: [],
-                reasoningContent: [],
-                isInsideReasoning: &isInsideReasoningContent,
-                buffer: &contentBuffer,
-                response: &response
-            )
-
+            reduce([], into: &response)
             if !response.choices.isEmpty {
-                emittedChunks.append(response)
+                emitted.append(response)
                 continue
             }
-
-            if pendingBuffer.contains(parser.startToken) || pendingBuffer.contains(parser.endToken) {
-                let sanitized = pendingBuffer
-                    .replacingOccurrences(of: parser.startToken, with: "")
-                    .replacingOccurrences(of: parser.endToken, with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !sanitized.isEmpty {
-                    emittedChunks.append(.init(
-                        choices: [.init(delta: .init(reasoningContent: sanitized))]
-                    ))
-                }
-            } else {
-                emittedChunks.append(.init(
-                    choices: [.init(delta: .init(content: pendingBuffer))]
-                ))
+            let hasToken = pending.contains(parser.startToken) || pending.contains(parser.endToken)
+            let text = hasToken
+                ? pending.replacingOccurrences(of: parser.startToken, with: "")
+                .replacingOccurrences(of: parser.endToken, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                : pending
+            if !text.isEmpty {
+                emitted.append(hasToken ? .single(reasoning: text) : .single(content: text))
             }
             contentBuffer = ""
         }
+        return emitted
+    }
 
-        return emittedChunks
+    private mutating func reduce(_ content: [String], into response: inout ChatCompletionChunk) {
+        let previousBuffer = contentBuffer
+        var hasProcessedReasoningToken = isInsideReasoningContent
+        let bufferContent = contentBuffer + content.joined()
+        contentBuffer = ""
+
+        if isInsideReasoningContent {
+            if let range = bufferContent.range(of: parser.endToken) {
+                isInsideReasoningContent = false
+                let (reasoning, remaining) = split(bufferContent, around: range)
+                response = reasoning.isEmpty ? .init(choices: []) : .single(reasoning: reasoning)
+                contentBuffer = remaining
+            } else {
+                response = .single(reasoning: bufferContent)
+            }
+        } else if let range = bufferContent.range(of: parser.startToken) {
+            hasProcessedReasoningToken = true
+            let (before, after) = split(bufferContent, around: range)
+            if let endRange = after.range(of: parser.endToken) {
+                let (reasoning, remaining) = split(after, around: endRange)
+                if !before.isEmpty {
+                    response = .single(content: before)
+                    if !reasoning.isEmpty || !remaining.isEmpty {
+                        contentBuffer = "\(parser.startToken)\(reasoning)\(parser.endToken)\(remaining)"
+                    }
+                } else if !reasoning.isEmpty {
+                    response = .single(reasoning: reasoning)
+                    contentBuffer = remaining
+                } else {
+                    response = remaining.isEmpty ? .init(choices: []) : .single(content: remaining)
+                }
+            } else {
+                isInsideReasoningContent = true
+                if !before.isEmpty {
+                    response = .single(content: before)
+                    contentBuffer = after
+                } else {
+                    response = after.isEmpty ? .init(choices: []) : .single(reasoning: after)
+                }
+            }
+        }
+
+        guard !hasProcessedReasoningToken, !previousBuffer.isEmpty,
+              !previousBuffer.contains(parser.startToken), !previousBuffer.contains(parser.endToken)
+        else { return }
+
+        if response.choices.isEmpty {
+            response = .single(content: previousBuffer)
+        } else {
+            let first = response.choices[0]
+            response.choices[0] = .init(
+                delta: .init(
+                    content: previousBuffer + (first.delta.content ?? ""),
+                    reasoning: first.delta.reasoning, reasoningContent: first.delta.reasoningContent,
+                    role: first.delta.role, toolCalls: first.delta.toolCalls, images: first.delta.images
+                ),
+                index: first.index
+            )
+        }
+    }
+
+    private func split(_ text: String, around range: Range<String.Index>) -> (String, String) {
+        (String(text[..<range.lowerBound]).trimmingCharactersFromEnd(in: .whitespacesAndNewlines),
+         String(text[range.upperBound...]).trimmingCharactersFromStart(in: .whitespacesAndNewlines))
     }
 }
 
-func reduceReasoningContent(
-    parser: CompletionReasoningDecoder,
-    content: [String],
-    reasoningContent: [String],
-    isInsideReasoning: inout Bool,
-    buffer: inout String,
-    response: inout ChatCompletionChunk
-) {
-    let previousBuffer = buffer
-    var hasProcessedReasoningToken = isInsideReasoning
-    let bufferContent = buffer + content.joined()
-    assert(reasoningContent.isEmpty)
-    buffer = ""
-
-    if !isInsideReasoning {
-        if let range = bufferContent.range(of: parser.startToken) {
-            hasProcessedReasoningToken = true
-            let beforeReasoning = String(bufferContent[..<range.lowerBound])
-                .trimmingCharactersFromEnd(in: .whitespacesAndNewlines)
-            let afterReasoningBegin = String(bufferContent[range.upperBound...])
-                .trimmingCharactersFromStart(in: .whitespacesAndNewlines)
-
-            if let endRange = afterReasoningBegin.range(of: parser.endToken) {
-                let reasoningText = String(afterReasoningBegin[..<endRange.lowerBound])
-                    .trimmingCharactersFromEnd(in: .whitespacesAndNewlines)
-                let remainingText = String(afterReasoningBegin[endRange.upperBound...])
-                    .trimmingCharactersFromStart(in: .whitespacesAndNewlines)
-
-                if !beforeReasoning.isEmpty {
-                    response = .init(choices: [.init(delta: .init(content: beforeReasoning))])
-                    if !reasoningText.isEmpty || !remainingText.isEmpty {
-                        buffer = "\(parser.startToken)\(reasoningText)\(parser.endToken)\(remainingText)"
-                    }
-                } else if !reasoningText.isEmpty {
-                    response = .init(choices: [.init(delta: .init(reasoningContent: reasoningText))])
-                    if !remainingText.isEmpty {
-                        buffer = remainingText
-                    }
-                } else if !remainingText.isEmpty {
-                    response = .init(choices: [.init(delta: .init(content: remainingText))])
-                } else {
-                    response = .init(choices: [])
-                }
-            } else {
-                isInsideReasoning = true
-                if !beforeReasoning.isEmpty {
-                    response = .init(choices: [.init(delta: .init(content: beforeReasoning))])
-                    if !afterReasoningBegin.isEmpty {
-                        buffer = afterReasoningBegin
-                    }
-                } else if !afterReasoningBegin.isEmpty {
-                    response = .init(choices: [.init(delta: .init(reasoningContent: afterReasoningBegin))])
-                } else {
-                    response = .init(choices: [])
-                }
-            }
-        }
-    } else {
-        hasProcessedReasoningToken = true
-        if let range = bufferContent.range(of: parser.endToken) {
-            isInsideReasoning = false
-
-            let reasoningText = String(bufferContent[..<range.lowerBound])
-                .trimmingCharactersFromEnd(in: .whitespacesAndNewlines)
-            let remainingText = String(bufferContent[range.upperBound...])
-                .trimmingCharactersFromStart(in: .whitespacesAndNewlines)
-
-            if !reasoningText.isEmpty {
-                response = .init(choices: [.init(delta: .init(reasoningContent: reasoningText))])
-            } else {
-                response = .init(choices: [])
-            }
-            if !remainingText.isEmpty {
-                buffer = remainingText
-            }
-        } else {
-            response = .init(choices: [.init(delta: .init(
-                reasoningContent: bufferContent
-            ))])
-        }
-    }
-
-    if !hasProcessedReasoningToken,
-       !previousBuffer.isEmpty,
-       !previousBuffer.contains(parser.startToken),
-       !previousBuffer.contains(parser.endToken)
-    {
-        if response.choices.isEmpty {
-            response = .init(choices: [.init(delta: .init(content: previousBuffer))])
-        } else {
-            var updatedChoices = response.choices
-            let firstChoice = updatedChoices[0]
-            let mergedContent = previousBuffer + (firstChoice.delta.content ?? "")
-            let updatedDelta = ChatCompletionChunk.Choice.Delta(
-                content: mergedContent,
-                reasoning: firstChoice.delta.reasoning,
-                reasoningContent: firstChoice.delta.reasoningContent,
-                role: firstChoice.delta.role,
-                toolCalls: firstChoice.delta.toolCalls,
-                images: firstChoice.delta.images
-            )
-            updatedChoices[0] = .init(
-                delta: updatedDelta,
-                index: firstChoice.index
-            )
-            response = .init(choices: updatedChoices)
-        }
+private extension ChatCompletionChunk {
+    static func single(content: String? = nil, reasoning: String? = nil) -> Self {
+        Self(choices: [.init(delta: .init(content: content, reasoningContent: reasoning))])
     }
 }

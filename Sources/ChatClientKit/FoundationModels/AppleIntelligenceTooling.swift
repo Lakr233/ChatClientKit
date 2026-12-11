@@ -1,252 +1,154 @@
-import Foundation
 internal import FoundationModels
+import Foundation
 
 @available(iOS 26.0, macOS 26, macCatalyst 26.0, *)
-enum AppleIntelligenceToolError: Error {
-    case invocationCaptured(ToolRequest)
-}
+enum AppleIntelligenceToolError: Error { case invocationCaptured(ToolRequest) }
 
 @available(iOS 26.0, macOS 26, macCatalyst 26.0, *)
 struct AppleIntelligenceToolProxy: Tool {
-    let name: String
-    let description: String
+    typealias Conversion = (tools: [any Tool], skipped: [(name: String, error: any Error)])
+    let name, description: String
     let parameters: GenerationSchema
 
-    init(
-        name: String,
-        description: String?,
-        parameters: [String: AnyCodingValue]?
-    ) throws {
-        self.name = name
-        self.description = description?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        self.parameters = try AppleIntelligenceToolSchema.makeGenerationSchema(
-            from: parameters
-        )
+    init(name: String, description: String?, parameters: [String: AnyCodingValue]?) throws {
+        (self.name, self.description) = (name, description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        self.parameters = try AppleIntelligenceToolSchema.makeGenerationSchema(from: parameters)
     }
 
     func call(arguments: GeneratedContent) async throws -> String {
-        let request = ToolRequest(name: name, args: arguments.jsonString)
-        throw AppleIntelligenceToolError.invocationCaptured(request)
-    }
-}
-
-@available(iOS 26.0, macOS 26, macCatalyst 26.0, *)
-extension AppleIntelligenceToolProxy {
-    struct SkippedTool {
-        let name: String
-        let error: any Error
+        throw AppleIntelligenceToolError.invocationCaptured(ToolRequest(name: name, args: arguments.jsonString))
     }
 
-    struct Conversion {
-        let tools: [any Tool]
-        let skipped: [SkippedTool]
-    }
-
-    /// Converts each tool on its own, so one schema FoundationModels can't
-    /// read drops only that tool (with a warning) instead of the request.
-    /// Throws only when every tool failed and the tool choice needs one.
-    static func makeProxies(
-        from tools: [ChatRequestBody.Tool],
-        toolChoice: ChatRequestBody.ToolChoice?
-    ) throws -> Conversion {
-        var proxies: [any Tool] = []
-        var skipped: [SkippedTool] = []
-        for tool in tools {
-            switch tool {
-            case let .function(name, description, parameters, _):
-                do {
-                    try proxies.append(AppleIntelligenceToolProxy(
-                        name: name,
-                        description: description,
-                        parameters: parameters
-                    ))
-                } catch {
-                    logger.warning("skipping tool \(name, privacy: .public) for Apple Intelligence: its parameter schema could not be converted: \(String(describing: error), privacy: .public)")
-                    skipped.append(SkippedTool(name: name, error: error))
-                }
+    /// Converts each tool independently so one unreadable schema drops only that tool;
+    /// throws only when every tool failed and `toolChoice` requires one.
+    static func makeProxies(from tools: [ChatRequestBody.Tool], toolChoice: ChatRequestBody.ToolChoice?) throws -> Conversion {
+        var proxies: [any Tool] = [], skipped: [(name: String, error: any Error)] = []
+        for case let .function(name, description, parameters, _) in tools {
+            do { try proxies.append(AppleIntelligenceToolProxy(name: name, description: description, parameters: parameters)) } catch {
+                logger.warning("skipping tool \(name, privacy: .public) for Apple Intelligence: its parameter schema could not be converted: \(String(describing: error), privacy: .public)")
+                skipped.append((name, error))
             }
         }
-
-        if proxies.isEmpty, let firstFailure = skipped.first {
-            switch toolChoice {
-            case .required, .function:
-                throw firstFailure.error
-            case .auto, nil:
-                break
-            }
+        if proxies.isEmpty, let first = skipped.first, toolChoice != nil, toolChoice != .auto {
+            throw first.error
         }
-        return Conversion(tools: proxies, skipped: skipped)
+        return (proxies, skipped)
     }
 }
 
 @available(iOS 26.0, macOS 26, macCatalyst 26.0, *)
 enum AppleIntelligenceToolSchema {
-    static func makeGenerationSchema(
-        from parameters: [String: AnyCodingValue]?
-    ) throws -> GenerationSchema {
-        let schema = normalize(
-            AppleIntelligenceJSONSchemaSanitizer.sanitize(
-                parameters?.untypedDictionary ?? [
-                    "type": "object",
-                    "properties": [String: Any](),
-                ]
-            ),
-            title: "ToolArguments"
-        )
-        let data = try JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys])
+    static func makeGenerationSchema(from parameters: [String: AnyCodingValue]?) throws -> GenerationSchema {
+        let raw = parameters?.untypedDictionary ?? ["type": "object", "properties": [String: Any]()]
+        let data = try JSONSerialization.data(withJSONObject: normalize(AppleIntelligenceJSONSchemaSanitizer.sanitize(raw), title: "ToolArguments"), options: [.sortedKeys])
         return try JSONDecoder().decode(GenerationSchema.self, from: data)
     }
 
     private static func normalize(_ value: Any, title: String) -> Any {
         if let array = value as? [Any] {
-            return array.enumerated().map { index, item in
-                normalize(item, title: "\(title)Item\(index)")
-            }
+            return array.enumerated().map { normalize($1, title: "\(title)Item\($0)") }
         }
-
         guard var object = value as? [String: Any] else { return value }
-
-        if let properties = object["properties"] as? [String: Any] {
-            let names = properties.keys.sorted()
-            object["properties"] = Dictionary(uniqueKeysWithValues: names.map { name in
-                (name, normalize(properties[name]!, title: "\(title)_\(name)"))
-            })
-            object["x-order"] = names
-            object["required"] = object["required"] ?? [String]()
-        }
-
-        if let items = object["items"] {
-            object["items"] = normalize(items, title: "\(title)Item")
-        }
-
-        if object["type"] as? String == "object" || object["properties"] != nil {
+        let properties = object["properties"] as? [String: Any]
+        if object["type"] as? String == "object" || properties != nil {
+            let names = properties?.keys.sorted() ?? []
             object["type"] = "object"
             object["title"] = object["title"] ?? title
-            object["properties"] = object["properties"] ?? [String: Any]()
-            object["x-order"] = object["x-order"] ?? [String]()
+            object["properties"] = properties.map { props in Dictionary(uniqueKeysWithValues: names.map { ($0, normalize(props[$0]!, title: "\(title)_\($0)")) }) } ?? object["properties"] ?? [String: Any]()
+            object["x-order"] = properties != nil ? names : (object["x-order"] ?? [String]())
             object["required"] = object["required"] ?? [String]()
             object["additionalProperties"] = false
         }
-
-        return object.mapValues { normalize($0, title: title) }
+        if let items = object["items"] {
+            object["items"] = normalize(items, title: "\(title)Item")
+        }
+        for (key, child) in object where key != "properties" && key != "items" {
+            object[key] = normalize(child, title: title)
+        }
+        return object
     }
 }
 
-/// Rewrites a tool's JSON Schema into the subset `GenerationSchema` decodes.
-/// Its decoder only reads `"type"` as a single string, so a nullable type
-/// such as `["boolean", "null"]` (common in MCP tools) made the whole request
-/// throw `DecodingError.typeMismatch`. Nullable values become optional
-/// properties instead.
+/// Rewrites JSON Schema into the subset `GenerationSchema` decodes: `"type"` must be a single
+/// string, so nullable shapes like `["boolean", "null"]` (common in MCP tools) become optional properties.
 enum AppleIntelligenceJSONSchemaSanitizer {
-    /// Keywords that only annotate a schema and are dropped.
-    static let droppedKeywords: Set<String> = ["$schema", "$id", "$comment", "nullable"]
-
     static func sanitize(_ schema: [String: Any]) -> [String: Any] {
         sanitizeSchema(schema).schema
     }
 
-    /// Returns the rewritten schema and whether it accepted `null`.
-    static func sanitizeSchema(_ input: [String: Any]) -> (schema: [String: Any], nullable: Bool) {
-        var object = input
-        var nullable = (object["nullable"] as? Bool) == true
-        for keyword in droppedKeywords {
-            object.removeValue(forKey: keyword)
+    private static func sanitizeSchema(_ input: [String: Any]) -> (schema: [String: Any], nullable: Bool) {
+        var object = input, nullable = (input["nullable"] as? Bool) == true
+        for key in ["$schema", "$id", "$comment", "nullable"] {
+            object.removeValue(forKey: key)
         }
 
-        // A nullable union written as anyOf / oneOf: [{X}, {"type": "null"}].
-        for keyword in ["anyOf", "oneOf"] {
-            guard let branches = object[keyword] as? [Any] else { continue }
-            var kept: [[String: Any]] = []
-            var keptOther: [Any] = []
+        for key in ["anyOf", "oneOf"] {
+            guard let branches = object[key] as? [Any] else { continue }
+            var kept: [Any] = []
             for branch in branches {
-                guard let branchObject = branch as? [String: Any] else {
-                    keptOther.append(branch)
-                    continue
+                guard let dict = branch as? [String: Any] else { kept.append(branch); continue }
+                if isNullOnly(dict) {
+                    nullable = true; continue
                 }
-                if isNullOnly(branchObject) {
-                    nullable = true
-                    continue
-                }
-                let result = sanitizeSchema(branchObject)
+                let result = sanitizeSchema(dict)
                 nullable = nullable || result.nullable
                 kept.append(result.schema)
             }
-            if kept.count == 1, keptOther.isEmpty {
-                object.removeValue(forKey: keyword)
-                // The parent's own keys (description, title) win.
-                object.merge(kept[0]) { parent, _ in parent }
-            } else if kept.isEmpty, keptOther.isEmpty {
-                object.removeValue(forKey: keyword)
+            if kept.count == 1, let single = kept[0] as? [String: Any] {
+                object.removeValue(forKey: key)
+                object.merge(single) { parent, _ in parent } // Parent keys (description, title) win.
             } else {
-                object[keyword] = kept + keptOther
+                object[key] = kept.isEmpty ? nil : kept
             }
         }
 
         if let types = object["type"] as? [Any] {
-            let names = types.compactMap { $0 as? String }
-            let nonNull = names.filter { $0 != "null" }
-            if nonNull.count != names.count || names.isEmpty { nullable = true }
+            let names = types.compactMap { $0 as? String }, nonNull = names.filter { $0 != "null" }
+            nullable = nullable || nonNull.count != names.count || names.isEmpty
             object["type"] = nonNull.first ?? "string"
         } else if object["type"] as? String == "null" {
-            nullable = true
-            object["type"] = "string"
+            (nullable, object["type"]) = (true, "string")
         }
-
         if let values = object["enum"] as? [Any] {
             let nonNull = values.filter { !($0 is NSNull) }
-            if nonNull.count != values.count { nullable = true }
+            nullable = nullable || nonNull.count != values.count
             object["enum"] = nonNull
         }
-
         if var properties = object["properties"] as? [String: Any] {
             var optional: Set<String> = []
-            for (name, value) in properties {
-                guard let property = value as? [String: Any] else { continue }
+            for case let (name, property as [String: Any]) in properties {
                 let result = sanitizeSchema(property)
                 properties[name] = result.schema
-                if result.nullable { optional.insert(name) }
+                if result.nullable {
+                    optional.insert(name)
+                }
             }
             object["properties"] = properties
             if let required = object["required"] as? [Any] {
-                object["required"] = required
-                    .compactMap { $0 as? String }
-                    .filter { properties[$0] != nil && !optional.contains($0) }
+                object["required"] = required.compactMap { $0 as? String }.filter { properties[$0] != nil && !optional.contains($0) }
             }
-        } else if object["required"] != nil, object["type"] as? String != "object" {
+        } else if object["type"] as? String != "object" {
             object.removeValue(forKey: "required")
         }
-
         if let items = object["items"] as? [String: Any] {
             object["items"] = sanitizeSchema(items).schema
         }
-
-        for keyword in ["$defs", "definitions"] {
-            guard var definitions = object[keyword] as? [String: Any] else { continue }
-            for (name, value) in definitions {
-                if let definition = value as? [String: Any] {
-                    definitions[name] = sanitizeSchema(definition).schema
-                }
+        for key in ["$defs", "definitions"] {
+            if let defs = object[key] as? [String: Any] {
+                object[key] = defs.mapValues { ($0 as? [String: Any]).map { sanitizeSchema($0).schema } ?? $0 }
             }
-            object[keyword] = definitions
         }
-
         if object["type"] == nil {
-            if object["properties"] != nil {
-                object["type"] = "object"
-            } else if object["items"] != nil {
-                object["type"] = "array"
-            }
+            object["type"] = object["properties"] != nil ? "object" : (object["items"] != nil ? "array" : nil)
         }
-
         return (object, nullable)
     }
 
     private static func isNullOnly(_ schema: [String: Any]) -> Bool {
-        if schema["type"] as? String == "null" { return true }
-        if let types = schema["type"] as? [Any] {
-            return !types.isEmpty && types.allSatisfy { ($0 as? String) == "null" }
+        switch schema["type"] {
+        case let type as String: type == "null"
+        case let types as [Any]: !types.isEmpty && types.allSatisfy { ($0 as? String) == "null" }
+        default: false
         }
-        return false
     }
 }

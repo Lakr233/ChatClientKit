@@ -1,126 +1,66 @@
-//
-//  MLXChatClient+Streaming.swift
-//  ChatClientKit
-//
-//  Created by GPT-5 Codex on 2025/11/10.
-//
-
-import CoreImage
-import Foundation
-@preconcurrency internal import MLXLLM
 @preconcurrency internal import MLXLMCommon
-@preconcurrency internal import MLXVLM
+import Foundation
 
-private struct UnsafeSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-
-    init(_ value: Value) {
-        self.value = value
-    }
-}
+private struct UnsafeSendableBox<Value>: @unchecked Sendable { let value: Value }
 
 @available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
 extension MLXChatClient {
-    func streamingChatCompletionRequestExecute(
-        body: ChatRequestBody,
-        token: UUID
-    ) async throws -> AnyAsyncSequence<ChatResponseChunk> {
+    func streamingChatCompletionRequestExecute(body: ChatRequestBody, token: UUID) async throws -> AnyAsyncSequence<ChatResponseChunk> {
         let userInput = try userInput(body: body)
-        let generateParameters = generateParameters(body: body)
-        let container = try await loadContainer()
+        let parameters = generateParameters(body: body)
+        let container = try await coordinator.container(for: modelConfiguration, kind: preferredKind)
+        let (kindLabel, modelName) = (preferredKind == .vlm ? "VLM" : "LLM", modelConfiguration.name)
+        logger.info("successfully loaded \(kindLabel) model: \(modelName)")
+
+        // Extract tools before `perform(nonSendable:)` consumes `userInput`.
         let toolSpecs = userInput.tools
         return try await container.perform(nonSendable: userInput) { context, lockedInput in
             let input = try await context.processor.prepare(input: lockedInput)
-
-            let toolCallFormat = modelConfiguration.toolCallFormat
-                ?? context.configuration.toolCallFormat
-                ?? .json
-            let streamInput = UnsafeSendableBox(input)
-            let streamContext = UnsafeSendableBox(context)
-            let streamParameters = generateParameters
-            let streamToolSpecs = toolSpecs
+            let toolCallFormat = modelConfiguration.toolCallFormat ?? context.configuration.toolCallFormat ?? .json
+            let boxed = UnsafeSendableBox(value: (input, context))
 
             return AsyncThrowingStream { continuation in
                 let workerTask = Task(priority: .userInitiated) {
                     defer { MLXChatClientQueue.shared.release(token: token) }
 
-                    let input = streamInput.value
-                    let context = streamContext.value
-
-                    var toolStream = MLXToolStreamState(
-                        format: toolCallFormat,
-                        tools: streamToolSpecs,
-                        toolChoice: body.toolChoice
-                    )
-
-                    var latestOutputLength = 0
-                    var shouldRemoveLeadingWhitespace = true
+                    let (input, context) = boxed.value
+                    var toolStream = MLXToolStreamState(format: toolCallFormat, tools: toolSpecs, toolChoice: body.toolChoice)
                     var decoder = ChunkDecoder(context: context, input: input)
 
                     do {
-                        let (tokenStream, generationTask) = try MLXLMCommon.generateTokensTask(
-                            input: input,
-                            parameters: streamParameters,
-                            context: context
-                        )
+                        let (tokenStream, generationTask) = try MLXLMCommon.generateTokensTask(input: input, parameters: parameters, context: context)
                         defer { generationTask.cancel() }
 
                         var generatedTokens: [Int] = []
-                        generationLoop: for await generation in tokenStream {
+                        for await generation in tokenStream {
                             if Task.isCancelled {
                                 logger.debug("cancelling current inference due to Task.isCancelled")
                                 generationTask.cancel()
-                                break generationLoop
+                                break
                             }
-
-                            guard case let .token(token) = generation else {
-                                continue
-                            }
-
+                            guard case let .token(token) = generation else { continue }
                             generatedTokens.append(token)
-                            let decodeResult = decoder.decode(
-                                tokens: generatedTokens,
-                                latestOutputLength: &latestOutputLength,
-                                shouldRemoveLeadingWhitespace: &shouldRemoveLeadingWhitespace
-                            )
-
-                            if let generatedChunk = decodeResult.chunk {
-                                for chunk in toolStream.process(generatedChunk) {
-                                    continuation.yield(chunk)
-                                }
+                            let (segments, shouldStop) = decoder.decode(tokens: generatedTokens)
+                            for chunk in toolStream.process(segments) {
+                                continuation.yield(chunk)
                             }
-
-                            if decodeResult.shouldStop {
+                            if shouldStop {
                                 logger.info("reached an additional terminating token")
                                 generationTask.cancel()
-                                break generationLoop
+                                break
                             }
                         }
                         await generationTask.value
 
-                        let output = context.tokenizer.decode(tokenIds: generatedTokens)
-                        if let finalChunk = decoder.makeChunk(
-                            text: output,
-                            previousLength: latestOutputLength,
-                            shouldRemoveLeadingWhitespace: &shouldRemoveLeadingWhitespace
-                        ) {
-                            for chunk in toolStream.process(finalChunk) {
-                                continuation.yield(chunk)
-                            }
+                        let (finalSegments, outputLength) = decoder.finalize(tokens: generatedTokens)
+                        for chunk in toolStream.process(finalSegments) {
+                            continuation.yield(chunk)
                         }
-                        if let finalChunk = decoder.finalize(
-                            shouldRemoveLeadingWhitespace: &shouldRemoveLeadingWhitespace
-                        ) {
-                            for chunk in toolStream.process(finalChunk) {
-                                continuation.yield(chunk)
-                            }
-                        }
-
                         for chunk in toolStream.finish() {
                             continuation.yield(chunk)
                         }
 
-                        logger.info("inference completed, total output length: \(output.count)")
+                        logger.info("inference completed, total output length: \(outputLength)")
                         continuation.finish()
                     } catch is CancellationError {
                         logger.debug("inference cancelled for token: \(token.uuidString)")
@@ -142,283 +82,161 @@ extension MLXChatClient {
     }
 }
 
-@available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
 struct MLXToolStreamState {
     private let processor: ToolCallProcessor?
     private let inferredMistralToolName: String?
     private var pendingMistralOutputs: [ToolCallProcessor.Output] = []
 
-    init(
-        format: ToolCallFormat,
-        tools: [[String: any Sendable]]?,
-        toolChoice: ChatRequestBody.ToolChoice? = nil
-    ) {
-        processor = if let tools, !tools.isEmpty {
-            ToolCallProcessor(format: format, tools: tools)
-        } else {
-            nil
-        }
-        let requiresTool = switch toolChoice {
-        case .required, .function: true
-        case .auto, nil: false
-        }
-        inferredMistralToolName = if format == .mistral,
-                                    requiresTool,
-                                    let tools,
-                                    tools.count == 1,
-                                    let function = tools[0]["function"] as? [String: any Sendable]
-        {
-            function["name"] as? String
-        } else {
-            nil
+    init(format: ToolCallFormat, tools: [[String: any Sendable]]?, toolChoice: ChatRequestBody.ToolChoice? = nil) {
+        processor = tools.flatMap { $0.isEmpty ? nil : ToolCallProcessor(format: format, tools: $0) }
+        let singleFn = format == .mistral && toolChoice != nil && toolChoice != .auto && tools?.count == 1
+            ? tools?[0]["function"] as? [String: any Sendable] : nil
+        inferredMistralToolName = singleFn?["name"] as? String
+    }
+
+    fileprivate init(processor: ToolCallProcessor?) {
+        self.processor = processor
+        inferredMistralToolName = nil
+    }
+
+    mutating func process(_ segments: [ReasoningEventEmitter.Segment]) -> [ChatResponseChunk] {
+        segments.flatMap { segment -> [ChatResponseChunk] in
+            switch segment {
+            case let .reasoning(text): [.reasoning(text)]
+            case let .response(text): processContent(text)
+            }
         }
     }
 
     mutating func process(_ generatedChunk: ChatCompletionChunk) -> [ChatResponseChunk] {
-        generatedChunk.choices.flatMap { choice in
-            var chunks: [ChatResponseChunk] = []
+        process(generatedChunk.choices.flatMap { choice -> [ReasoningEventEmitter.Segment] in
+            var segments: [ReasoningEventEmitter.Segment] = []
             if let reasoning = choice.delta.reasoningContent {
-                chunks.append(.reasoning(reasoning))
+                segments.append(.reasoning(reasoning))
             }
-            guard let content = choice.delta.content else { return chunks }
-            guard let processor else {
-                chunks.append(.text(content))
-                return chunks
+            if let content = choice.delta.content {
+                segments.append(.response(content))
             }
-
-            let outputs = processor.processChunkOutputs(content)
-            if inferredMistralToolName == nil {
-                chunks.append(contentsOf: outputs.compactMap(responseChunk))
-            } else {
-                pendingMistralOutputs.append(contentsOf: outputs)
-            }
-            return chunks
-        }
+            return segments
+        })
     }
 
     mutating func finish() -> [ChatResponseChunk] {
         guard let processor else { return [] }
         let eosOutputs = processor.processEOSOutputs()
-        guard let toolName = inferredMistralToolName else {
-            return eosOutputs.compactMap(responseChunk)
-        }
+        guard let toolName = inferredMistralToolName else { return eosOutputs.compactMap(responseChunk) }
 
         let outputs = pendingMistralOutputs + eosOutputs
         pendingMistralOutputs.removeAll(keepingCapacity: true)
-        guard !outputs.contains(where: { output in
-            if case .toolCall = output { true } else { false }
-        }) else {
-            return outputs.compactMap(responseChunk)
+        let hasToolCall = outputs.contains {
+            if case .toolCall = $0 {
+                true
+            } else {
+                false
+            }
         }
-
-        let text = outputs.reduce(into: "") { result, output in
-            if case let .response(value) = output { result += value }
+        if !hasToolCall, let arguments = bareToolArguments(from: outputs, toolName: toolName) {
+            return [.tool(ToolRequest(name: toolName, args: arguments))]
         }
-        guard let arguments = bareToolArguments(from: text, toolName: toolName) else {
-            return outputs.compactMap(responseChunk)
-        }
-        return [.tool(ToolRequest(name: toolName, args: arguments))]
+        return outputs.compactMap(responseChunk)
     }
 
-    private func bareToolArguments(from text: String, toolName: String) -> String? {
+    private mutating func processContent(_ content: String) -> [ChatResponseChunk] {
+        guard let processor else { return [.text(content)] }
+        let outputs = processor.processChunkOutputs(content)
+        guard inferredMistralToolName == nil else {
+            pendingMistralOutputs.append(contentsOf: outputs)
+            return []
+        }
+        return outputs.compactMap(responseChunk)
+    }
+
+    private func bareToolArguments(from outputs: [ToolCallProcessor.Output], toolName: String) -> String? {
+        let text = outputs.reduce(into: "") {
+            if case let .response(value) = $1 {
+                $0 += value
+            }
+        }
         guard let data = text.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
-
-        let arguments: [String: Any]
-        if object["name"] as? String == toolName,
-           let nested = object["arguments"] as? [String: Any]
-        {
-            arguments = nested
-        } else {
-            arguments = object
-        }
-        guard let normalized = try? JSONSerialization.data(
-            withJSONObject: arguments,
-            options: [.sortedKeys]
-        ) else { return nil }
-        return String(data: normalized, encoding: .utf8)
+        return sortedJSON((object["name"] as? String == toolName ? object["arguments"] as? [String: Any] : nil) ?? object)
     }
 }
 
-@available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
-func responseChunks(
-    from generatedChunk: ChatCompletionChunk,
-    toolProcessor: ToolCallProcessor?
-) -> [ChatResponseChunk] {
-    generatedChunk.choices.flatMap { choice in
-        var chunks: [ChatResponseChunk] = []
-        if let reasoning = choice.delta.reasoningContent {
-            chunks.append(.reasoning(reasoning))
-        }
-        if let content = choice.delta.content {
-            if let toolProcessor {
-                chunks.append(contentsOf: toolProcessor.processChunkOutputs(content).compactMap(responseChunk))
-            } else {
-                chunks.append(.text(content))
-            }
-        }
-        return chunks
-    }
+func responseChunks(from generatedChunk: ChatCompletionChunk, toolProcessor: ToolCallProcessor?) -> [ChatResponseChunk] {
+    var state = MLXToolStreamState(processor: toolProcessor)
+    return state.process(generatedChunk)
 }
 
-@available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
 func responseChunk(from output: ToolCallProcessor.Output) -> ChatResponseChunk? {
     switch output {
-    case let .response(text):
-        return .text(text)
-    case let .toolCall(toolCall):
-        return .tool(ToolRequest(
-            id: toolCall.id,
-            name: toolCall.function.name,
-            args: toolCallArgsToJSON(toolCall.function.arguments)
-        ))
+    case let .response(text): return .text(text)
+    case let .toolCall(call):
+        let args = sortedJSON(call.function.arguments.mapValues { $0.anyValue }) ?? "{}"
+        return .tool(ToolRequest(id: call.id, name: call.function.name, args: args))
     case let .rejectedToolCall(rejected):
-        // A tool-call-shaped payload that could not become an executable call.
-        // It is protocol residue, not assistant text, so it never reaches the UI.
+        // Tool-call-shaped protocol residue, not assistant text — never surface to the UI.
         logger.warning("dropping rejected tool call: \(rejected.reason.rawValue)")
         return nil
     }
 }
 
-@available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
-struct ChunkDecodeResult {
-    let chunk: ChatCompletionChunk?
-    let shouldStop: Bool
-}
-
-@available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
-struct ChunkDecoder {
-    let context: ModelContext
-    var reasoningEmitter: ReasoningEventEmitter?
+private struct ChunkDecoder {
+    private let tokenizer: any Tokenizer
+    private var reasoningEmitter: ReasoningEventEmitter?
+    private var emittedLength = 0
+    private var trimLeadingWhitespace = true
 
     init(context: ModelContext, input: LMInput) {
-        self.context = context
+        tokenizer = context.tokenizer
         guard let config = context.configuration.reasoningConfig else { return }
-
-        let promptTokens = input.text.tokens.asArray(Int.self)
-        let prompt = context.tokenizer.decode(tokenIds: promptTokens)
-        let primedInside = ReasoningEventEmitter.promptEndsInsideReasoning(
-            renderedPromptTail: prompt,
-            config: config
-        )
-        reasoningEmitter = ReasoningEventEmitter(
-            config: config,
-            primedInside: primedInside
-        )
+        let prompt = tokenizer.decode(tokenIds: input.text.tokens.asArray(Int.self))
+        let primed = ReasoningEventEmitter.promptEndsInsideReasoning(renderedPromptTail: prompt, config: config)
+        reasoningEmitter = ReasoningEventEmitter(config: config, primedInside: primed)
     }
 
-    mutating func decode(
-        tokens: [Int],
-        latestOutputLength: inout Int,
-        shouldRemoveLeadingWhitespace: inout Bool
-    ) -> ChunkDecodeResult {
-        var text = context.tokenizer.decode(tokenIds: tokens)
-        let previousLength = latestOutputLength
-        defer { latestOutputLength = text.count }
-
-        while text.hasSuffix(MLXChatClient.decoderErrorSuffix) {
-            text.removeLast(MLXChatClient.decoderErrorSuffix.count)
+    mutating func decode(tokens: [Int]) -> (segments: [ReasoningEventEmitter.Segment], shouldStop: Bool) {
+        var text = tokenizer.decode(tokenIds: tokens)
+        // Hold incomplete multi-byte UTF-8 sequences until the next token completes them.
+        while text.hasSuffix("\u{FFFD}") {
+            text.removeLast()
         }
-
-        let chunk = makeChunk(
-            text: text,
-            previousLength: previousLength,
-            shouldRemoveLeadingWhitespace: &shouldRemoveLeadingWhitespace
-        )
-
-        var mutableText = text
-        var shouldStop = false
-        for terminator in ChatClientConstants.additionalTerminatingTokens {
-            var terminated = false
-            while mutableText.hasSuffix(terminator) {
-                mutableText.removeLast(terminator.count)
-                terminated = true
-            }
-            if terminated {
-                shouldStop = true
-            }
-        }
-
-        return .init(chunk: chunk, shouldStop: shouldStop)
+        let segments = emitDelta(from: text)
+        emittedLength = text.count
+        return (segments, ChatClientConstants.additionalTerminatingTokens.contains { text.hasSuffix($0) })
     }
 
-    mutating func makeChunk(
-        text: String,
-        previousLength: Int,
-        shouldRemoveLeadingWhitespace: inout Bool
-    ) -> ChatCompletionChunk? {
-        guard previousLength < text.count else { return nil }
-        let chunkRange = previousLength ..< text.count
-        let startIndex = text.index(text.startIndex, offsetBy: chunkRange.lowerBound)
-        let endIndex = text.index(text.startIndex, offsetBy: chunkRange.upperBound)
-        let chunkContent = String(text[startIndex ..< endIndex])
-
-        let segments: [ReasoningEventEmitter.Segment]
-        if var reasoningEmitter {
-            segments = reasoningEmitter.process(chunkContent)
-            self.reasoningEmitter = reasoningEmitter
-        } else {
-            segments = [.response(chunkContent)]
-        }
-        return makeChunk(
-            segments: segments,
-            shouldRemoveLeadingWhitespace: &shouldRemoveLeadingWhitespace
-        )
+    mutating func finalize(tokens: [Int]) -> (segments: [ReasoningEventEmitter.Segment], outputLength: Int) {
+        // Decode without stripping U+FFFD so any trailing malformed bytes flush at EOS.
+        let output = tokenizer.decode(tokenIds: tokens)
+        let tail = emitDelta(from: output)
+        emittedLength = output.count
+        return (tail + trimLeading(reasoningEmitter?.finalize() ?? []), output.count)
     }
 
-    mutating func finalize(
-        shouldRemoveLeadingWhitespace: inout Bool
-    ) -> ChatCompletionChunk? {
-        guard var reasoningEmitter else { return nil }
-        let segments = reasoningEmitter.finalize()
-        self.reasoningEmitter = reasoningEmitter
-        return makeChunk(
-            segments: segments,
-            shouldRemoveLeadingWhitespace: &shouldRemoveLeadingWhitespace
-        )
+    private mutating func emitDelta(from text: String) -> [ReasoningEventEmitter.Segment] {
+        guard emittedLength < text.count else { return [] }
+        let delta = String(text.dropFirst(emittedLength))
+        return trimLeading(reasoningEmitter?.process(delta) ?? [.response(delta)])
     }
 
-    private func makeChunk(
-        segments: [ReasoningEventEmitter.Segment],
-        shouldRemoveLeadingWhitespace: inout Bool
-    ) -> ChatCompletionChunk? {
-        let choices = segments.compactMap { segment -> ChatCompletionChunk.Choice? in
-            var text: String
-            let isReasoning: Bool
-            switch segment {
-            case let .reasoning(value):
-                text = value
-                isReasoning = true
-            case let .response(value):
-                text = value
-                isReasoning = false
+    private mutating func trimLeading(_ segments: [ReasoningEventEmitter.Segment]) -> [ReasoningEventEmitter.Segment] {
+        segments.compactMap { segment -> ReasoningEventEmitter.Segment? in
+            let (raw, isReasoning): (String, Bool) = switch segment {
+            case let .reasoning(v): (v, true)
+            case let .response(v): (v, false)
             }
-
-            if shouldRemoveLeadingWhitespace {
-                text = text.trimmingCharactersFromStart(in: .whitespacesAndNewlines)
-                shouldRemoveLeadingWhitespace = text.isEmpty
+            let text = trimLeadingWhitespace ? raw.trimmingCharactersFromStart(in: .whitespacesAndNewlines) : raw
+            if trimLeadingWhitespace {
+                trimLeadingWhitespace = text.isEmpty
             }
-            guard !text.isEmpty else { return nil }
-
-            let delta = if isReasoning {
-                ChatCompletionChunk.Choice.Delta(reasoningContent: text)
-            } else {
-                ChatCompletionChunk.Choice.Delta(content: text)
-            }
-            return .init(delta: delta)
+            return text.isEmpty ? nil : (isReasoning ? .reasoning(text) : .response(text))
         }
-        return choices.isEmpty ? nil : .init(choices: choices)
     }
 }
 
-@available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
-private func toolCallArgsToJSON(_ arguments: [String: JSONValue]) -> String {
-    let anyObject = arguments.mapValues { $0.anyValue }
-    guard let data = try? JSONSerialization.data(withJSONObject: anyObject, options: [.sortedKeys]),
-          let json = String(data: data, encoding: .utf8)
-    else {
-        return "{}"
-    }
-    return json
+private func sortedJSON(_ object: [String: Any]) -> String? {
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return nil }
+    return String(data: data, encoding: .utf8)
 }

@@ -1,73 +1,41 @@
-//
-//  RemoteResponsesClientUnitTests.swift
-//  ChatClientKit
-//
-//  Created by GPT-5 Codex on 2025/12/5.
-//
-
 @testable import ChatClientKit
 import Foundation
-import ServerEvent
 import Testing
 
 struct RemoteResponsesClientUnitTests {
+    private static let addedAssistantMessage = #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#
+
+    // MARK: - Request Encoding
+
     @Test
     func `Builds responses payload from chat request`() throws {
-        let session = MockURLSession(result: .failure(TestError()))
-        let dependencies = RemoteClientDependencies(
-            session: session,
-            eventSourceFactory: DefaultEventSourceFactory(),
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            additionalHeaders: ["X-Test": "value"],
-            additionalBodyField: ["foo": "bar"],
-            dependencies: dependencies
-        )
-
+        let client = TestHelpers.makeMockResponsesClient(additionalHeaders: ["X-Test": "value"], additionalBodyField: ["foo": "bar"])
         let body = ChatRequestBody(messages: [
             .system(content: .text(" guide ")),
             .user(content: .text(" hi ")),
             .tool(content: .text("tool result"), toolCallID: "call-1"),
         ])
 
-        let request = try client.makeURLRequest(
-            body: client.resolve(body: body, stream: false)
-        )
+        let request = try client.makeURLRequest(body: client.resolve(body: body, stream: false))
         #expect(request.url?.absoluteString == "https://example.com/v1/responses")
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(TestHelpers.requireAPIKey())")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-key")
         #expect(request.value(forHTTPHeaderField: "X-Test") == "value")
 
-        let bodyData = try #require(request.httpBody)
-        let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let json = try TestHelpers.jsonObject(from: request)
         #expect(json["model"] as? String == "gpt-resp")
         #expect(json["stream"] as? Bool == false)
         #expect(json["foo"] as? String == "bar")
-
-        let instructions = json["instructions"] as? String
-        #expect(instructions?.contains("guide") == true)
+        #expect((json["instructions"] as? String)?.contains("guide") == true)
 
         let input = try #require(json["input"] as? [[String: Any]])
         #expect(input.count >= 2)
 
-        // Original user content preserved
-        let user = try #require(input.first { ($0["role"] as? String) == "user" })
+        let user = try #require(input.first { $0["role"] as? String == "user" })
         #expect(user["type"] as? String == "message")
-        let content = try #require(user["content"] as? [[String: Any]])
-        let firstContent = try #require(content.first)
+        let firstContent = try #require((user["content"] as? [[String: Any]])?.first)
         #expect(firstContent["type"] as? String == "input_text")
         #expect(firstContent["text"] as? String == " hi ")
 
-        // Tool output stays encoded
         let toolOutput = try #require(input.first { $0["type"] as? String == "function_call_output" })
         #expect(toolOutput["call_id"] as? String == "call-1")
         #expect(toolOutput["output"] as? String == "tool result")
@@ -75,55 +43,19 @@ struct RemoteResponsesClientUnitTests {
 
     @Test
     func `Encodes tools using responses schema`() throws {
-        let session = MockURLSession(result: .failure(TestError()))
-        let dependencies = RemoteClientDependencies(
-            session: session,
-            eventSourceFactory: DefaultEventSourceFactory(),
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let parameters: [String: AnyCodingValue] = [
-            "type": .string("object"),
-            "properties": .object([
-                "query": .object([
-                    "type": .string("string"),
-                ]),
-            ]),
-            "required": .array([.string("query")]),
-        ]
+        let client = TestHelpers.makeMockResponsesClient()
         let body = ChatRequestBody(
             messages: [.user(content: .text("hi"))],
-            tools: [
-                .function(
-                    name: "search",
-                    description: "Searches the index",
-                    parameters: parameters,
-                    strict: true
-                ),
-            ]
+            tools: [.function(
+                name: "search", description: "Searches the index",
+                parameters: ["type": "object", "properties": ["query": ["type": "string"]], "required": ["query"]],
+                strict: true
+            )]
         )
 
-        let request = try client.makeURLRequest(
-            body: client.resolve(body: body, stream: false)
-        )
-        let bodyData = try #require(request.httpBody)
-        let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-
+        let json = try TestHelpers.jsonObject(from: client.makeURLRequest(body: client.resolve(body: body, stream: false)))
         let tools = try #require(json["tools"] as? [[String: Any]])
         #expect(tools.count == 1)
-
         let tool = try #require(tools.first)
         #expect(tool["type"] as? String == "function")
         #expect(tool["name"] as? String == "search")
@@ -131,51 +63,22 @@ struct RemoteResponsesClientUnitTests {
         #expect(tool["strict"] as? Bool == true)
         #expect(tool["function"] == nil)
 
-        let encodedParameters = try #require(tool["parameters"] as? [String: Any])
-        #expect(encodedParameters["type"] as? String == "object")
-        let properties = try #require(encodedParameters["properties"] as? [String: Any])
-        let query = try #require(properties["query"] as? [String: Any])
-        #expect(query["type"] as? String == "string")
-        let required = try #require(encodedParameters["required"] as? [String])
-        #expect(required == ["query"])
+        let params = try #require(tool["parameters"] as? [String: Any])
+        #expect(params["type"] as? String == "object")
+        let properties = try #require(params["properties"] as? [String: Any])
+        #expect((properties["query"] as? [String: Any])?["type"] as? String == "string")
+        #expect(params["required"] as? [String] == ["query"])
     }
 
     @Test
     func `Includes assistant tool calls in responses payload`() throws {
-        let session = MockURLSession(result: .failure(TestError()))
-        let dependencies = RemoteClientDependencies(
-            session: session,
-            eventSourceFactory: DefaultEventSourceFactory(),
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let toolCall = ChatRequestBody.Message.ToolCall(
-            id: "call-1",
-            function: .init(name: "do_calc", arguments: "{\"v\":1}")
-        )
+        let client = TestHelpers.makeMockResponsesClient()
         let body = ChatRequestBody(messages: [
-            .assistant(content: nil, toolCalls: [toolCall]),
+            .assistant(content: nil, toolCalls: [.init(id: "call-1", function: .init(name: "do_calc", arguments: #"{"v":1}"#))]),
             .tool(content: .text("result text"), toolCallID: "call-1"),
         ])
 
-        let request = try client.makeURLRequest(
-            body: client.resolve(body: body, stream: false)
-        )
-        let bodyData = try #require(request.httpBody)
-        let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-
+        let json = try TestHelpers.jsonObject(from: client.makeURLRequest(body: client.resolve(body: body, stream: false)))
         let input = try #require(json["input"] as? [[String: Any]])
         #expect(input.count >= 2)
 
@@ -183,776 +86,157 @@ struct RemoteResponsesClientUnitTests {
         let functionCallID = try #require(functionCall["id"] as? String)
         #expect(functionCall["call_id"] as? String == "call-1")
         #expect(functionCall["name"] as? String == "do_calc")
-        #expect(functionCall["arguments"] as? String == "{\"v\":1}")
-        #expect(functionCallID.hasPrefix("fc_"))
-        #expect(functionCallID != "call-1")
+        #expect(functionCall["arguments"] as? String == #"{"v":1}"#)
+        #expect(functionCallID.hasPrefix("fc_") && functionCallID != "call-1")
 
         let tool = try #require(input.first { $0["type"] as? String == "function_call_output" })
         let toolOutputID = try #require(tool["id"] as? String)
         #expect(tool["call_id"] as? String == "call-1")
         #expect(tool["output"] as? String == "result text")
-        #expect(toolOutputID.hasPrefix("fco_"))
-        #expect(toolOutputID != "call-1")
+        #expect(toolOutputID.hasPrefix("fco_") && toolOutputID != "call-1")
     }
 
-    @Test
-    func `Decodes function-only output into tool call choice`() throws {
-        let responseJSON: [String: Any] = [
-            "output": [
-                [
-                    "type": "function_call",
-                    "call_id": "call_only",
-                    "name": "only_tool",
-                    "arguments": "{\"ready\":true}",
-                ],
-            ],
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
+    // MARK: - Non-Streaming Decoder & Errors
 
-        let result = try decoder.decodeResponse(from: responseData)
-        let tool = try #require(ChatResponse(chunks: result).tools.first)
-        #expect(tool.id == "call_only")
-        #expect(tool.name == "only_tool")
-        #expect(tool.args == "{\"ready\":true}")
-    }
+    struct DecodeCase: Sendable { let label: String, json: String; var text: String = "", tools: [ToolRequest] = [] }
 
-    @Test
-    func `Decodes multiple output items and keeps tool calls with their message`() throws {
-        let responseJSON: [String: Any] = [
-            "id": "resp_2",
-            "created_at": 1234,
-            "model": "gpt-resp",
-            "output": [
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "output_text", "text": "First"],
-                    ],
-                ],
-                [
-                    "type": "function_call",
-                    "id": "call_1",
-                    "name": "do_first",
-                    "arguments": "{\"foo\":1}",
-                ],
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "output_text", "text": "Second"],
-                    ],
-                ],
-                [
-                    "type": "function_call",
-                    "id": "call_2",
-                    "name": "do_second",
-                    "arguments": "{\"bar\":2}",
-                ],
-            ],
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
+    static let decodeCases: [DecodeCase] = [
+        .init(label: "function-only", json: #"{"output":[{"type":"function_call","call_id":"call_only","name":"only_tool","arguments":"{\"ready\":true}"}]}"#, tools: [.init(id: "call_only", name: "only_tool", args: #"{"ready":true}"#)]),
+        .init(label: "multiple interleaved", json: #"{"id":"resp_2","created_at":1234,"model":"gpt-resp","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First"}]},{"type":"function_call","id":"call_1","name":"do_first","arguments":"{\"foo\":1}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second"}]},{"type":"function_call","id":"call_2","name":"do_second","arguments":"{\"bar\":2}"}]}"#, text: "FirstSecond", tools: [.init(id: "call_1", name: "do_first", args: #"{"foo":1}"#), .init(id: "call_2", name: "do_second", args: #"{"bar":2}"#)]),
+        .init(label: "unsupported modalities", json: #"{"id":"resp_3","created_at":1234,"model":"gpt-resp","output":[{"type":"message","role":"assistant","content":[{"type":"output_audio"},{"type":"output_image","text":"diagram"}]}]}"#, text: "[AUDIO]diagram"),
+        .init(label: "ignores echoed user", json: #"{"id":"resp_echo","created_at":1234,"model":"gpt-resp","output":[{"type":"message","role":"user","content":[{"type":"input_text","text":"What is 2+3?"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"2 + 3 is 5."}]}]}"#, text: "2 + 3 is 5."),
+        .init(label: "nested tool_call", json: #"{"output":[{"type":"tool_call","id":"call_obj","call_id":"tool_call_1","function":{"name":"lookup_weather","arguments":"{\"city\":\"Paris\"}"}}]}"#, tools: [.init(id: "tool_call_1", name: "lookup_weather", args: #"{"city":"Paris"}"#)]),
+        .init(label: "refusal", json: #"{"id":"resp_refusal","created_at":1234,"model":"gpt-resp","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","text":"I cannot help with that."}]}]}"#, text: "I cannot help with that."),
+        .init(label: "stop-only", json: #"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer"}]}]}"#, text: "Answer"),
+        .init(label: "text + tool call", json: #"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Next do:"}]},{"type":"function_call","id":"call_x","name":"do_next","arguments":"{\"x\":1}"}]}"#, text: "Next do:", tools: [.init(id: "call_x", name: "do_next", args: #"{"x":1}"#)]),
+    ]
 
-        let result = try decoder.decodeResponse(from: responseData)
-        let response = ChatResponse(chunks: result)
-
-        #expect(response.text.contains("First"))
-        #expect(response.text.contains("Second"))
-
-        #expect(response.tools.count == 2)
-        #expect(response.tools[0].name == "do_first")
-        #expect(response.tools[1].name == "do_second")
-    }
-
-    @Test
-    func `Decodes placeholders for unsupported modalities`() throws {
-        let responseJSON: [String: Any] = [
-            "id": "resp_3",
-            "created_at": 1234,
-            "model": "gpt-resp",
-            "output": [
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "output_audio"],
-                        ["type": "output_image", "text": "diagram"],
-                    ],
-                ],
-            ],
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
-
-        let result = try decoder.decodeResponse(from: responseData)
-        let content = ChatResponse(chunks: result).text
-        #expect(content.contains("[AUDIO]"))
-        #expect(content.contains("diagram"))
-    }
-
-    @Test
-    func `Decoder ignores echoed user messages in provider output`() throws {
-        let responseJSON: [String: Any] = [
-            "id": "resp_echo",
-            "created_at": 1234,
-            "model": "gpt-resp",
-            "output": [
-                [
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        ["type": "input_text", "text": "What is 2+3?"],
-                    ],
-                ],
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "output_text", "text": "2 + 3 is 5."],
-                    ],
-                ],
-            ],
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
-
-        let result = try decoder.decodeResponse(from: responseData)
-        let response = ChatResponse(chunks: result)
-        #expect(response.text == "2 + 3 is 5.")
-    }
-
-    @Test
-    func `Decodes tool_call items with nested function payload`() throws {
-        let responseJSON: [String: Any] = [
-            "output": [
-                [
-                    "type": "tool_call",
-                    "id": "call_obj",
-                    "call_id": "tool_call_1",
-                    "function": [
-                        "name": "lookup_weather",
-                        "arguments": "{\"city\":\"Paris\"}",
-                    ],
-                ],
-            ],
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
-
-        let result = try decoder.decodeResponse(from: responseData)
-        let tool = try #require(ChatResponse(chunks: result).tools.first)
-        #expect(tool.id == "tool_call_1")
-        #expect(tool.name == "lookup_weather")
-        #expect(tool.args == "{\"city\":\"Paris\"}")
+    @Test(arguments: decodeCases)
+    func `Decodes non-streaming responses output variants`(_ testCase: DecodeCase) throws {
+        let response = try decode(testCase.json)
+        #expect(response.text == testCase.text)
+        #expect(response.tools == testCase.tools)
     }
 
     @Test
     func `Error extractor flags non-success string status`() throws {
-        let payload: [String: Any] = [
-            "status": "failed",
-            "message": "boom",
-        ]
-        let data = try JSONSerialization.data(withJSONObject: payload)
-        let extractor = RemoteResponsesErrorExtractor()
-
-        let error = extractor.extractError(from: data)
-        #expect(error != nil)
-        #expect(error?.localizedDescription.contains("boom") == true)
+        let error = try #require(RemoteResponsesErrorExtractor().extractError(from: Data(#"{"status":"failed","message":"boom"}"#.utf8)))
+        #expect(error.localizedDescription.contains("boom"))
     }
+
+    // MARK: - Streaming
 
     @Test
     func `Streaming emits text deltas and tool calls`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Hi"}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hi"}"#)),
-            .event(TestEvent(data: #"{"type":"response.function_call_arguments.delta","item_id":"call_1","name":"calc","delta":"{"#)),
-            .event(TestEvent(data: #"{"type":"response.function_call_arguments.done","item_id":"call_1","name":"calc","arguments":"{\"v\":1}"}"#)),
-            .event(TestEvent(data: #"{"type":"response.completed"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
+        let client = TestHelpers.makeMockResponsesClient(events: TestHelpers.sseEvents(from: [
+            Self.addedAssistantMessage,
+            #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Hi"}"#,
+            #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hi"}"#,
+            #"{"type":"response.function_call_arguments.delta","item_id":"call_1","name":"calc","delta":"{"}"#,
+            #"{"type":"response.function_call_arguments.done","item_id":"call_1","name":"calc","arguments":"{\"v\":1}"}"#,
+            #"{"type":"response.completed"}"#,
+        ]))
+        let chunks = try await TestHelpers.collectChunks(from: client.streamingChat(body: ChatRequestBody(messages: [.user(content: .text("hi"))])))
 
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
+        #expect(client.collectedErrors == nil)
+        #expect(chunks.compactMap(\.textValue) == ["Hi"])
+        #expect(chunks.compactMap(\.toolValue) == [.init(id: "call_1", name: "calc", args: #"{"v":1}"#)])
 
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        var received: [ChatResponseChunk] = []
-        for try await item in stream {
-            received.append(item)
-        }
-
-        let firstContent = received.compactMap(\.textValue).first
-        #expect(firstContent == "Hi")
-
-        let toolCall = received.compactMap(\.toolValue).first
-        #expect(toolCall?.name == "calc")
-        #expect(toolCall?.args == "{\"v\":1}")
-
-        let capturedRequest = try #require(eventFactory.lastRequest)
+        let capturedRequest = try #require(client.mockEventFactory?.lastRequest)
         #expect(capturedRequest.url?.absoluteString == "https://example.com/v1/responses")
-        let bodyData = try #require(capturedRequest.httpBody)
-        let bodyJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let bodyJSON = try TestHelpers.jsonObject(from: capturedRequest)
         #expect(bodyJSON["stream"] as? Bool == true)
     }
 
-    @Test
-    func `Streaming stop chunk does not duplicate final text`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Hi"}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hi"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
+    struct StreamContentCase: Sendable { let label: String, payloads: [String], expected: [ChatResponseChunk] }
 
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
+    static let streamContentCases: [StreamContentCase] = [
+        .init(label: "stop chunk dedup", payloads: [addedAssistantMessage, #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Hi"}"#, #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hi"}"#], expected: [.text("Hi")]),
+        .init(label: "content_part.done dedup", payloads: [addedAssistantMessage, #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Hi"}"#, #"{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"part":{"type":"output_text","text":"Hi"}}"#, #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hi"}"#], expected: [.text("Hi")]),
+        .init(label: "done text fallback", payloads: [addedAssistantMessage, #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hola"}"#], expected: [.text("Hola")]),
+        .init(label: "refusal.done", payloads: [addedAssistantMessage, #"{"type":"response.refusal.done","item_id":"msg_1","output_index":0,"refusal":"nope"}"#], expected: [.text("nope")]),
+        .init(label: "reasoning_text.done", payloads: [addedAssistantMessage, #"{"type":"response.reasoning_text.done","item_id":"msg_1","output_index":0,"text":"final chain"}"#], expected: [.reasoning("final chain")]),
+    ]
 
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        var chunks: [ChatResponseChunk] = []
-        for try await item in stream {
-            chunks.append(item)
-        }
-
-        #expect(chunks.count >= 1)
-        #expect(chunks.first?.textValue == "Hi")
-    }
-
-    @Test
-    func `Streaming ignores content_part.done full text to avoid duplication`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Hi"}"#)),
-            .event(TestEvent(data: #"{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"part":{"type":"output_text","text":"Hi"}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hi"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        var texts: [String] = []
-        for try await item in stream {
-            if let text = item.textValue {
-                texts.append(text)
-            }
-        }
-
-        #expect(texts.first == "Hi")
-        if texts.count > 1 {
-            #expect(texts.last?.isEmpty == true)
-        }
-    }
-
-    @Test
-    func `Streaming emits done text when no deltas`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hola"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        var texts: [String] = []
-        for try await item in stream {
-            if let text = item.textValue {
-                texts.append(text)
-            }
-        }
-
-        #expect(texts.first == "Hola")
-        if texts.count > 1 {
-            #expect(texts.last?.isEmpty == true)
-        }
+    @Test(arguments: streamContentCases)
+    func `Streaming handles text deduplication, fallback, refusal, and reasoning`(_ testCase: StreamContentCase) async throws {
+        let chunks = try await TestHelpers.streamResponsesChunks(payloads: testCase.payloads)
+        #expect(chunks == testCase.expected)
     }
 
     @Test
     func `Streaming emits error when response fails`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.failed","response":{"status":"failed","error":{"message":"boom"}}}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        for try await _ in stream {}
-
-        let capturedError = client.collectedErrors
-        #expect(capturedError?.contains("boom") == true)
-    }
-
-    @Test
-    func `Decodes refusal content with refusal finish reason`() throws {
-        let responseJSON: [String: Any] = [
-            "id": "resp_refusal",
-            "created_at": 1234,
-            "model": "gpt-resp",
-            "output": [
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "refusal", "text": "I cannot help with that."],
-                    ],
-                ],
-            ],
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
-
-        let result = try decoder.decodeResponse(from: responseData)
-        let text = ChatResponse(chunks: result).text
-        #expect(text == "I cannot help with that.")
-    }
-
-    @Test
-    func `Decodes finish reasons for stop vs tool calls`() throws {
-        let stopJSON: [String: Any] = [
-            "output": [
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "output_text", "text": "Answer"],
-                    ],
-                ],
-            ],
-        ]
-        let stopData = try JSONSerialization.data(withJSONObject: stopJSON)
-        let decoder = RemoteResponsesChatResponseDecoder(decoder: JSONDecoderWrapper())
-        let stopResponse = try decoder.decodeResponse(from: stopData)
-        #expect(ChatResponse(chunks: stopResponse).text == "Answer")
-
-        let toolJSON: [String: Any] = [
-            "output": [
-                [
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        ["type": "output_text", "text": "Next do:"],
-                    ],
-                ],
-                [
-                    "type": "function_call",
-                    "id": "call_x",
-                    "name": "do_next",
-                    "arguments": "{\"x\":1}",
-                ],
-            ],
-        ]
-        let toolData = try JSONSerialization.data(withJSONObject: toolJSON)
-        let toolResponse = try decoder.decodeResponse(from: toolData)
-        let toolResult = ChatResponse(chunks: toolResponse)
-        #expect(toolResult.text.contains("Next do:"))
-        #expect(toolResult.tools.first?.name == "do_next")
-    }
-
-    @Test
-    func `Streaming emits refusal content with refusal finish reason`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.refusal.done","item_id":"msg_1","output_index":0,"refusal":"nope"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        var refusalText: String?
-        for try await object in stream {
-            if let text = object.textValue, !text.isEmpty {
-                refusalText = text
-                break
-            }
-        }
-
-        #expect(refusalText == "nope")
+        let client = TestHelpers.makeMockResponsesClient(events: TestHelpers.sseEvents(from: [
+            #"{"type":"response.failed","response":{"status":"failed","error":{"message":"boom"}}}"#,
+        ]))
+        _ = try await TestHelpers.collectChunks(from: client.streamingChat(body: ChatRequestBody(messages: [.user(content: .text("hi"))])))
+        #expect(client.collectedErrors?.contains("boom") == true)
     }
 
     @Test
     func `Streaming emits text and tool calls from multiple output items`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#)),
-            .event(TestEvent(data: #"{"type":"response.in_progress","response":{"id":"resp_1","status":"in_progress"}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Calling tool"}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Calling tool"}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Calling tool"}]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":1,"item":{"id":"call_1","type":"function_call","name":"search","call_id":"call_1"}}"#)),
-            .event(TestEvent(data: #"{"type":"response.function_call_arguments.delta","item_id":"call_1","output_index":1,"delta":"{\"q\":"}"#)),
-            .event(TestEvent(data: #"{"type":"response.function_call_arguments.delta","item_id":"call_1","output_index":1,"delta":"\"test\"}"}"#)),
-            .event(TestEvent(data: #"{"type":"response.function_call_arguments.done","item_id":"call_1","output_index":1,"name":"search","arguments":"{\"q\":\"test\"}"}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_item.done","output_index":1,"item":{"id":"call_1","type":"function_call","name":"search","call_id":"call_1","arguments":"{\"q\":\"test\"}"}}"#)),
-            .event(TestEvent(data: #"{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
+        let chunks = try await TestHelpers.streamResponsesChunks(payloads: [
+            #"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+            #"{"type":"response.in_progress","response":{"id":"resp_1","status":"in_progress"}}"#,
+            Self.addedAssistantMessage,
+            #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Calling tool"}"#,
+            #"{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Calling tool"}"#,
+            #"{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Calling tool"}]}}"#,
+            #"{"type":"response.output_item.added","output_index":1,"item":{"id":"call_1","type":"function_call","name":"search","call_id":"call_1"}}"#,
+            #"{"type":"response.function_call_arguments.delta","item_id":"call_1","output_index":1,"delta":"{\"q\":"}"#,
+            #"{"type":"response.function_call_arguments.delta","item_id":"call_1","output_index":1,"delta":"\"test\"}"}"#,
+            #"{"type":"response.function_call_arguments.done","item_id":"call_1","output_index":1,"name":"search","arguments":"{\"q\":\"test\"}"}"#,
+            #"{"type":"response.output_item.done","output_index":1,"item":{"id":"call_1","type":"function_call","name":"search","call_id":"call_1","arguments":"{\"q\":\"test\"}"}}"#,
+            #"{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#,
+        ])
 
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("search for test"))])
-        )
-
-        var received: [ChatResponseChunk] = []
-        for try await item in stream {
-            received.append(item)
-        }
-
-        let response = ChatResponse(chunks: received)
+        let response = ChatResponse(chunks: chunks)
         #expect(response.text == "Calling tool")
-        #expect(response.tools.count == 1)
-        #expect(response.tools.first?.name == "search")
-        #expect(response.tools.first?.args == "{\"q\":\"test\"}")
+        #expect(response.tools == [.init(id: "call_1", name: "search", args: #"{"q":"test"}"#)])
     }
 
-    @Test
-    func `Streaming collects tool calls from tool_call output items`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"call_1","type":"tool_call","call_id":"tool_call_1","function":{"name":"search","arguments":"{\"q\":\"test\"}"}}}"#)),
-            .event(TestEvent(data: #"{"type":"response.tool_call_arguments.done","item_id":"tool_call_1","output_index":0,"name":"search","arguments":"{\"q\":\"test\"}"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
+    struct StreamToolCase: Sendable { let label: String, payloads: [String], expectedID: String }
 
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
+    static let streamToolCases: [StreamToolCase] = [
+        .init(label: "tool_call item", payloads: [#"{"type":"response.output_item.added","output_index":0,"item":{"id":"call_1","type":"tool_call","call_id":"tool_call_1","function":{"name":"search","arguments":"{\"q\":\"test\"}"}}}"#, #"{"type":"response.tool_call_arguments.done","item_id":"tool_call_1","output_index":0,"name":"search","arguments":"{\"q\":\"test\"}"}"#], expectedID: "tool_call_1"),
+        .init(label: "item_id merged with call_id", payloads: [#"{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"name":"search","arguments":"{\"q\":\"test\"}"}"#, #"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"search"}}"#], expectedID: "call_1"),
+        .init(label: "output_item.done only", payloads: [#"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"search","arguments":"{\"q\":\"test\"}"}}"#], expectedID: "call_1"),
+    ]
 
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("search for test"))])
-        )
-
-        var received: [ChatResponseChunk] = []
-        for try await item in stream {
-            received.append(item)
-        }
-
-        let response = ChatResponse(chunks: received)
-        #expect(response.tools.count == 1)
-        #expect(response.tools.first?.id == "tool_call_1")
-        #expect(response.tools.first?.name == "search")
-        #expect(response.tools.first?.args == "{\"q\":\"test\"}")
+    @Test(arguments: streamToolCases)
+    func `Streaming collects tool call variants`(_ testCase: StreamToolCase) async throws {
+        let chunks = try await TestHelpers.streamResponsesChunks(payloads: testCase.payloads)
+        #expect(ChatResponse(chunks: chunks).tools == [.init(id: testCase.expectedID, name: "search", args: #"{"q":"test"}"#)])
     }
 
-    @Test
-    func `Streaming merges item_id arguments with final call_id`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"name":"search","arguments":"{\"q\":\"test\"}"}"#)),
-            .event(TestEvent(data: #"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"search"}}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("search for test"))])
-        )
-
-        var received: [ChatResponseChunk] = []
-        for try await item in stream {
-            received.append(item)
-        }
-
-        let response = ChatResponse(chunks: received)
-        #expect(response.tools.count == 1)
-        #expect(response.tools.first?.id == "call_1")
-        #expect(response.tools.first?.name == "search")
-        #expect(response.tools.first?.args == "{\"q\":\"test\"}")
-    }
-
-    @Test
-    func `Streaming collects tool call from output_item_done without argument events`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"search","arguments":"{\"q\":\"test\"}"}}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("search for test"))])
-        )
-
-        var received: [ChatResponseChunk] = []
-        for try await item in stream {
-            received.append(item)
-        }
-
-        let response = ChatResponse(chunks: received)
-        #expect(response.tools.count == 1)
-        #expect(response.tools.first?.id == "call_1")
-        #expect(response.tools.first?.name == "search")
-        #expect(response.tools.first?.args == "{\"q\":\"test\"}")
-    }
-
-    @Test
-    func `Streaming emits reasoning content from reasoning_text.done`() async throws {
-        let events: [EventSource.EventType] = [
-            .event(TestEvent(data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#)),
-            .event(TestEvent(data: #"{"type":"response.reasoning_text.done","item_id":"msg_1","output_index":0,"text":"final chain"}"#)),
-            .closed,
-        ]
-        let eventFactory = MockEventSourceFactory(recordedEvents: events)
-        let dependencies = RemoteClientDependencies(
-            session: MockURLSession(result: .failure(TestError())),
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteResponsesErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteResponsesChatClient(
-            model: "gpt-resp",
-            baseURL: "https://example.com",
-            path: "/v1/responses",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let stream = try await client.streamingChat(
-            body: ChatRequestBody(messages: [.user(content: .text("hi"))])
-        )
-
-        var reasoningContent: String?
-        for try await item in stream {
-            if case let .reasoning(reasoning) = item, !reasoning.isEmpty {
-                reasoningContent = reasoning
-                break
-            }
-        }
-
-        #expect(reasoningContent == "final chain")
+    private func decode(_ json: String) throws -> ChatResponse {
+        try ChatResponse(chunks: RemoteResponsesChatResponseDecoder().decodeResponse(from: Data(json.utf8)))
     }
 }
 
-// MARK: - Test Doubles
+/// Regression coverage for FlowDown#248: Responses API expects flat `input_image` parts
+/// (`{"type":"input_image","image_url":"<url>","detail":"auto"}`) rather than a nested `image_url` object.
+struct ResponsesImageInputEncodingTests {
+    private let imageURL = URL(string: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
 
-final class MockURLSession: URLSessioning, @unchecked Sendable {
-    var result: Result<(Data, URLResponse), Swift.Error>
-    private(set) var lastRequest: URLRequest?
+    struct DetailCase: Sendable { let detail: ChatRequestBody.Message.ContentPart.ImageDetail?, expected: String }
 
-    init(result: Result<(Data, URLResponse), Swift.Error>) {
-        self.result = result
-    }
+    static let detailCases: [DetailCase] = [.init(detail: nil, expected: "auto"), .init(detail: .high, expected: "high")]
 
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        lastRequest = request
-        return try result.get()
-    }
-}
+    @Test(arguments: detailCases)
+    func `Image part encodes flat image_url string with expected detail`(_ testCase: DetailCase) throws {
+        let chatBody = ChatRequestBody(messages: [.user(content: .parts([.text("describe this"), .imageURL(imageURL, detail: testCase.detail)]))])
+        let body = ResponsesRequestTransformer().makeRequestBody(from: chatBody, model: "gpt-resp", stream: false)
+        let json = try TestHelpers.jsonObject(from: JSONEncoder.stableRequestEncoder.encode(body))
+        let input = try #require(json["input"] as? [[String: Any]])
+        let user = try #require(input.first { $0["role"] as? String == "user" })
+        let content = try #require(user["content"] as? [[String: Any]])
+        let part = try #require(content.first { $0["type"] as? String == "input_image" })
 
-final class MockEventSourceFactory: EventSourceProducing, @unchecked Sendable {
-    var recordedEvents: [EventSource.EventType]
-    private(set) var lastRequest: URLRequest?
-
-    init(recordedEvents: [EventSource.EventType]) {
-        self.recordedEvents = recordedEvents
-    }
-
-    func makeDataTask(for request: URLRequest) -> EventStreamTask {
-        lastRequest = request
-        return MockEventStreamTask(recordedEvents: recordedEvents)
+        #expect(part["type"] as? String == "input_image")
+        let encodedURL = try #require(part["image_url"] as? String)
+        #expect(encodedURL == imageURL.absoluteString)
+        #expect(part["detail"] as? String == testCase.expected)
+        #expect(part["url"] == nil)
     }
 }
-
-struct MockEventStreamTask: EventStreamTask {
-    let recordedEvents: [EventSource.EventType]
-
-    func events() -> AsyncStream<EventSource.EventType> {
-        AsyncStream { continuation in
-            for event in recordedEvents {
-                continuation.yield(event)
-            }
-            continuation.finish()
-        }
-    }
-}
-
-struct TestEvent: EVEvent {
-    var id: String?
-    var event: String?
-    var data: String?
-    var other: [String: String]?
-    var time: String?
-}
-
-struct TestError: Swift.Error {}

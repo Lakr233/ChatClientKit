@@ -1,165 +1,83 @@
-//
-//  EventSource.swift
-//  EventSource
-//
-//  Copyright © 2023 Firdavs Khaydarov (Recouse). All rights reserved.
-//  Licensed under the MIT License.
-//
+// Copyright © 2023 Firdavs Khaydarov (Recouse). MIT License.
 
+internal import os
 import Foundation
 
-///
-/// An `EventSource` instance opens a persistent connection to an HTTP server,
-/// which sends events in `text/event-stream` format.
-/// The connection remains open until closed by calling `close()`.
-///
+public enum EventSourceError: LocalizedError {
+    case undefinedConnectionError
+    case connectionError(statusCode: Int, response: Data)
+    case alreadyConsumed
+
+    public var errorDescription: String? {
+        if case .alreadyConsumed = self {
+            "The `DataTask` events stream is already being consumed by another task."
+        } else {
+            nil
+        }
+    }
+}
+
 public struct EventSource: Sendable {
-    public enum Mode: Sendable {
-        case `default`
-        case dataOnly
-    }
+    public enum Mode: Sendable { case `default`, dataOnly }
+    public enum ReadyState: Int, Sendable { case none = -1, connecting = 0, open = 1, closed = 2 }
+    public enum EventType: Sendable { case error(Error), event(EVEvent), open, closed }
 
-    /// State of the connection.
-    public enum ReadyState: Int, Sendable {
-        case none = -1
-        case connecting = 0
-        case open = 1
-        case closed = 2
-    }
-
-    /// Event type.
-    public enum EventType: Sendable {
-        case error(Error)
-        case event(EVEvent)
-        case open
-        case closed
-    }
-
-    let mode: Mode
-
-    let eventParser: @Sendable () -> EventParser
-
+    private let eventParser: @Sendable () -> EventParser
     public var timeoutInterval: TimeInterval
 
     public init(mode: Mode = .default, timeoutInterval: TimeInterval = 300) {
         self.init(mode: mode, eventParser: ServerEventParser(mode: mode), timeoutInterval: timeoutInterval)
     }
 
-    public init(
-        mode: Mode = .default,
-        eventParser: @autoclosure @escaping @Sendable () -> EventParser,
-        timeoutInterval: TimeInterval = 300
-    ) {
-        self.mode = mode
+    public init(mode _: Mode = .default, eventParser: @autoclosure @escaping @Sendable () -> EventParser, timeoutInterval: TimeInterval = 300) {
         self.eventParser = eventParser
         self.timeoutInterval = timeoutInterval
     }
 
     public func dataTask(for urlRequest: URLRequest) -> DataTask {
-        DataTask(
-            urlRequest: urlRequest,
-            eventParser: eventParser(),
-            timeoutInterval: timeoutInterval
-        )
+        DataTask(urlRequest: urlRequest, eventParser: eventParser(), timeoutInterval: timeoutInterval)
     }
 }
 
 public extension EventSource {
-    /// An EventSource task that handles connecting to the URLRequest and creating an event stream.
-    ///
-    /// Creation of a task is exclusively handled by ``EventSource``. A new task can be created by calling
-    /// ``EventSource/EventSource/dataTask(for:)`` method on the EventSource instance. After creating a task,
-    /// it can be started by iterating event stream returned by ``DataTask/events()``.
     class DataTask: @unchecked Sendable {
-        let _readyState: Mutex<ReadyState> = Mutex(.none)
-
-        /// A value representing the state of the connection.
-        public var readyState: ReadyState {
-            get {
-                _readyState.withLock { $0 }
-            }
-            set {
-                _readyState.withLock { $0 = newValue }
-            }
+        private struct State: Sendable {
+            var readyState: ReadyState = .none
+            var lastMessageId = ""
+            var consumed = false
         }
 
-        let _lastMessageId: Mutex<String> = Mutex("")
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        private let eventParser: EventParser
+        private let timeoutInterval: TimeInterval
 
-        /// Last event's ID string value.
-        ///
-        /// Sent in a HTTP request header and used when a user is to reestablish the connection.
-        public var lastMessageId: String {
-            get {
-                _lastMessageId.withLock { $0 }
-            }
-            set {
-                _lastMessageId.withLock { $0 = newValue }
-            }
-        }
-
-        /// A URLRequest of the events source.
         public let urlRequest: URLRequest
 
-        let _eventParser: Mutex<EventParser>
-
-        var eventParser: EventParser {
-            get {
-                _eventParser.withLock { $0 }
-            }
-            set {
-                _eventParser.withLock { $0 = newValue }
-            }
+        public var readyState: ReadyState {
+            get { state.withLock { $0.readyState } }
+            set { state.withLock { $0.readyState = newValue } }
         }
 
-        let timeoutInterval: TimeInterval
-
-        let _httpResponseErrorStatusCode: Mutex<Int?> = Mutex(nil)
-
-        var httpResponseErrorStatusCode: Int? {
-            get {
-                _httpResponseErrorStatusCode.withLock { $0 }
-            }
-            set {
-                _httpResponseErrorStatusCode.withLock { $0 = newValue }
-            }
+        public var lastMessageId: String {
+            get { state.withLock { $0.lastMessageId } }
+            set { state.withLock { $0.lastMessageId = newValue } }
         }
 
-        let _consumed: Mutex<Bool> = Mutex(false)
-
-        var consumed: Bool {
-            get {
-                _consumed.withLock { $0 }
-            }
-            set {
-                _consumed.withLock { $0 = newValue }
-            }
-        }
-
-        var urlSessionConfiguration: URLSessionConfiguration {
-            let configuration = URLSessionConfiguration.default
-            configuration.httpAdditionalHeaders = [
-                HTTPHeaderField.accept: Accept.eventStream,
-                HTTPHeaderField.cacheControl: CacheControl.noStore,
-                HTTPHeaderField.lastEventID: lastMessageId,
-            ]
-            configuration.timeoutIntervalForRequest = timeoutInterval
-            configuration.timeoutIntervalForResource = timeoutInterval
-            return configuration
-        }
-
-        init(
-            urlRequest: URLRequest,
-            eventParser: EventParser,
-            timeoutInterval: TimeInterval
-        ) {
+        init(urlRequest: URLRequest, eventParser: EventParser, timeoutInterval: TimeInterval) {
             self.urlRequest = urlRequest
-            _eventParser = Mutex(eventParser)
+            self.eventParser = eventParser
             self.timeoutInterval = timeoutInterval
         }
 
-        /// Creates and returns event stream.
         public func events() -> AsyncStream<EventType> {
-            if consumed {
+            let lastEventID: String? = state.withLock { state in
+                guard !state.consumed else { return nil }
+                state.consumed = true
+                state.readyState = .connecting
+                return state.lastMessageId
+            }
+
+            guard let lastEventID else {
                 return AsyncStream { continuation in
                     continuation.yield(.error(EventSourceError.alreadyConsumed))
                     continuation.finish()
@@ -167,157 +85,112 @@ public extension EventSource {
             }
 
             return AsyncStream { continuation in
-                let sessionDelegate = SessionDelegate()
-                let urlSession = URLSession(
-                    configuration: urlSessionConfiguration,
-                    delegate: sessionDelegate,
-                    delegateQueue: nil
-                )
-                let urlSessionDataTask = urlSession.dataTask(with: urlRequest)
+                let configuration = URLSessionConfiguration.default
+                configuration.httpAdditionalHeaders = ["Accept": "text/event-stream", "Cache-Control": "no-store", "Last-Event-ID": lastEventID]
+                configuration.timeoutIntervalForRequest = timeoutInterval
+                configuration.timeoutIntervalForResource = timeoutInterval
 
-                let sessionDelegateTask = Task { [weak self] in
-                    for await event in sessionDelegate.eventStream {
-                        guard let self else { return }
-
-                        switch event {
-                        case let .didCompleteWithError(error):
-                            handleSessionError(error, stream: continuation, urlSession: urlSession)
-                        case let .didReceiveResponse(response, completionHandler):
-                            handleSessionResponse(
-                                response,
-                                stream: continuation,
-                                urlSession: urlSession,
-                                completionHandler: completionHandler
-                            )
-                        case let .didReceiveData(data):
-                            parseMessages(from: data, stream: continuation, urlSession: urlSession)
-                        }
-                    }
-                }
-
-                continuation.onTermination = { @Sendable [weak self] _ in
-                    sessionDelegateTask.cancel()
-                    urlSession.invalidateAndCancel()
-                    Task { self?.close(stream: continuation, urlSession: urlSession) }
-                }
-
-                urlSessionDataTask.resume()
-                readyState = .connecting
-                consumed = true
+                let delegate = SessionDelegate(dataTask: self, parser: eventParser, continuation: continuation)
+                let urlSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                continuation.onTermination = { @Sendable _ in self.cancel(urlSession: urlSession) }
+                urlSession.dataTask(with: urlRequest).resume()
             }
         }
 
-        func handleSessionError(
-            _ error: Error?,
-            stream continuation: AsyncStream<EventType>.Continuation,
-            urlSession: URLSession
-        ) {
-            guard readyState != .closed else {
-                close(stream: continuation, urlSession: urlSession)
-                return
+        public func cancel(urlSession: URLSession) {
+            state.withLock {
+                $0.readyState = .closed
+                $0.lastMessageId = ""
             }
-
-            // Send error event
-            if let error {
-                sendErrorEvent(with: error, stream: continuation)
-            }
-
-            // Close connection
-            close(stream: continuation, urlSession: urlSession)
+            urlSession.invalidateAndCancel()
         }
 
-        func handleSessionResponse(
-            _ response: URLResponse,
-            stream continuation: AsyncStream<EventType>.Continuation,
-            urlSession: URLSession,
-            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-        ) {
-            guard readyState != .closed else {
-                completionHandler(.cancel)
-                return
+        fileprivate func markOpenIfNeeded() -> Bool {
+            state.withLock { state in
+                guard state.readyState != .open, state.readyState != .closed else { return false }
+                state.readyState = .open
+                return true
             }
+        }
 
-            guard let httpResponse = response as? HTTPURLResponse else {
-                completionHandler(.cancel)
-                return
+        fileprivate func close(with error: Error? = nil, stream continuation: AsyncStream<EventType>.Continuation, urlSession: URLSession) {
+            let shouldFinish = state.withLock { state in
+                let wasOpen = state.readyState != .closed
+                state.readyState = .closed
+                state.lastMessageId = ""
+                return wasOpen
             }
-
-            // Stop connection when 204 response code, otherwise keep open
-            guard httpResponse.statusCode != 204 else {
-                completionHandler(.cancel)
-                close(stream: continuation, urlSession: urlSession)
-                return
-            }
-
-            if 200 ... 299 ~= httpResponse.statusCode {
-                if readyState != .open {
-                    setOpen(stream: continuation)
+            if shouldFinish {
+                if let error {
+                    continuation.yield(.error(error))
                 }
-            } else {
-                httpResponseErrorStatusCode = httpResponse.statusCode
-            }
-
-            completionHandler(.allow)
-        }
-
-        /// Closes the connection, if one was made,
-        /// and sets the `readyState` property to `.closed`.
-        /// - Returns: State before closing.
-        func close(stream continuation: AsyncStream<EventType>.Continuation, urlSession: URLSession) {
-            let previousState = readyState
-            if previousState != .closed {
                 continuation.yield(.closed)
                 continuation.finish()
             }
-            cancel(urlSession: urlSession)
-        }
-
-        func parseMessages(
-            from data: Data,
-            stream continuation: AsyncStream<EventType>.Continuation,
-            urlSession: URLSession
-        ) {
-            if let httpResponseErrorStatusCode {
-                self.httpResponseErrorStatusCode = nil
-                handleSessionError(
-                    EventSourceError.connectionError(statusCode: httpResponseErrorStatusCode, response: data),
-                    stream: continuation,
-                    urlSession: urlSession
-                )
-                return
-            }
-
-            let events = eventParser.parse(data)
-
-            // Update last message ID
-            if let lastMessageWithId = events.last(where: { $0.id != nil }) {
-                lastMessageId = lastMessageWithId.id ?? ""
-            }
-
-            for item in events {
-                continuation.yield(.event(item))
-            }
-        }
-
-        func setOpen(stream continuation: AsyncStream<EventType>.Continuation) {
-            readyState = .open
-            continuation.yield(.open)
-        }
-
-        func sendErrorEvent(with error: Error, stream continuation: AsyncStream<EventType>.Continuation) {
-            continuation.yield(.error(error))
-        }
-
-        /// Cancels the task.
-        ///
-        /// ## Notes:
-        /// The event stream supports cooperative task cancellation. However, it should be noted that
-        /// canceling the parent Task only cancels the underlying `URLSessionDataTask` of
-        /// ``EventSource/EventSource/DataTask``; this does not actually stop the ongoing request.
-        public func cancel(urlSession: URLSession) {
-            readyState = .closed
-            lastMessageId = ""
             urlSession.invalidateAndCancel()
+        }
+    }
+}
+
+/// URLSession serializes delegate callbacks on its internal queue (`delegateQueue: nil`),
+/// so mutable `parser` and `errorStatusCode` need no separate locking.
+private final class SessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    // Strongly retains `dataTask` so iterating `task.events()` without holding `task` survives `-O`.
+    private let dataTask: EventSource.DataTask
+    private let continuation: AsyncStream<EventSource.EventType>.Continuation
+    private var parser: EventParser
+    private var errorStatusCode: Int?
+
+    init(dataTask: EventSource.DataTask, parser: EventParser, continuation: AsyncStream<EventSource.EventType>.Continuation) {
+        self.dataTask = dataTask
+        self.parser = parser
+        self.continuation = continuation
+    }
+
+    func urlSession(_ session: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+        dataTask.close(with: error, stream: continuation, urlSession: session)
+    }
+
+    func urlSession(_ session: URLSession, dataTask _: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard dataTask.readyState != .closed, let httpResponse = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+
+        if httpResponse.statusCode == 204 {
+            // Cancel the HTTP task before closing the stream to preserve callback ordering.
+            completionHandler(.cancel)
+            dataTask.close(stream: continuation, urlSession: session)
+            return
+        }
+
+        if (200 ... 299).contains(httpResponse.statusCode) {
+            if dataTask.markOpenIfNeeded() {
+                continuation.yield(.open)
+            }
+        } else {
+            // Defer error emission until body data arrives (empty body closes cleanly at EOF).
+            errorStatusCode = httpResponse.statusCode
+        }
+
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask _: URLSessionDataTask, didReceive data: Data) {
+        guard dataTask.readyState != .closed else { return }
+
+        if let statusCode = errorStatusCode {
+            errorStatusCode = nil
+            dataTask.close(with: EventSourceError.connectionError(statusCode: statusCode, response: data), stream: continuation, urlSession: session)
+            return
+        }
+
+        let events = parser.parse(data)
+        if let lastID = events.last(where: { $0.id != nil })?.id {
+            dataTask.lastMessageId = lastID
+        }
+        for event in events {
+            continuation.yield(.event(event))
         }
     }
 }

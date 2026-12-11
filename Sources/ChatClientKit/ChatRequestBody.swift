@@ -1,13 +1,21 @@
 import Foundation
 
 public extension CodingUserInfoKey {
-    /// Set to `true` on an encoder to make assistant messages emit their
-    /// stored reasoning as `reasoning_content`. See
-    /// ``ChatRequestBody/preservesReasoningContent``.
+    /// Set to `true` on an encoder to emit assistant reasoning as `reasoning_content`.
     static let preservesReasoningContent = CodingUserInfoKey(rawValue: "preservesReasoningContent")!
 }
 
-public struct ChatRequestBody: Sendable, Encodable {
+public typealias ToolDefinition = ChatRequestBody.Tool
+
+public protocol ChatRequestConvertible { func asChatRequestBody() throws -> ChatRequestBody }
+
+public extension ChatRequestConvertible {
+    func encodedBody(using encoder: JSONEncoder = JSONEncoder()) throws -> Data {
+        try encoder.encode(asChatRequestBody())
+    }
+}
+
+public struct ChatRequestBody: Sendable, Encodable, ChatRequestConvertible {
     public var model: String?
     public var messages: [Message]
     public var maxCompletionTokens: Int?
@@ -15,32 +23,19 @@ public struct ChatRequestBody: Sendable, Encodable {
     public var temperature: Double?
     public var tools: [Tool]?
     public var toolChoice: ToolChoice?
-
-    /// Client-side switch, never serialized itself: when true, assistant turns
-    /// carry their stored reasoning back to the provider as
-    /// `reasoning_content`. Off by default because some providers (DeepSeek)
-    /// reject echoed reasoning, while preserved-thinking models (Kimi K-series)
-    /// require it.
+    /// Client-side switch, never serialized itself: when true, assistant turns carry stored
+    /// reasoning back as `reasoning_content`. Off by default because some providers (DeepSeek)
+    /// reject echoed reasoning, while preserved-thinking models (Kimi K-series) require it.
     public var preservesReasoningContent: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case model
-        case messages
-        case maxCompletionTokens = "max_completion_tokens"
-        case stream
-        case temperature
-        case tools
-        case toolChoice = "tool_choice"
+        case model, messages, stream, temperature, tools
+        case maxCompletionTokens = "max_completion_tokens", toolChoice = "tool_choice"
     }
 
     public init(
-        model: String? = nil,
-        messages: [Message] = [],
-        maxCompletionTokens: Int? = nil,
-        stream: Bool? = nil,
-        temperature: Double? = nil,
-        tools: [Tool]? = nil,
-        toolChoice: ToolChoice? = nil
+        model: String? = nil, messages: [Message] = [], maxCompletionTokens: Int? = nil,
+        stream: Bool? = nil, temperature: Double? = nil, tools: [Tool]? = nil, toolChoice: ToolChoice? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -50,75 +45,69 @@ public struct ChatRequestBody: Sendable, Encodable {
         self.tools = tools
         self.toolChoice = toolChoice
     }
-}
 
-public extension ChatRequestBody {
-    /// Wire-level `tool_choice`. `auto`/`required` encode as bare strings,
-    /// a specific function encodes as the object form of the completions API.
-    enum ToolChoice: Sendable, Equatable {
-        case auto
-        case required
-        case function(name: String)
-    }
-}
-
-extension ChatRequestBody.ToolChoice: Encodable {
-    enum RootKey: CodingKey {
-        case type
-        case function
+    public func asChatRequestBody() -> ChatRequestBody {
+        self
     }
 
-    enum FunctionKey: CodingKey {
-        case name
+    public func mergingAdjacentAssistantMessages() -> ChatRequestBody {
+        var copy = self
+        copy.messages = ChatRequest.mergeAssistantMessages(messages)
+        return copy
     }
 
-    public func encode(to encoder: any Encoder) throws {
-        switch self {
-        case .auto:
-            var container = encoder.singleValueContainer()
-            try container.encode("auto")
+    func selectedTools() throws -> [Tool] {
+        let tools = tools ?? []
+        switch toolChoice {
+        case .auto, nil: return tools
         case .required:
-            var container = encoder.singleValueContainer()
-            try container.encode("required")
-        case let .function(name):
-            var container = encoder.container(keyedBy: RootKey.self)
-            try container.encode("function", forKey: .type)
-            var functionContainer = container.nestedContainer(
-                keyedBy: FunctionKey.self,
-                forKey: .function
-            )
-            try functionContainer.encode(name, forKey: .name)
+            guard !tools.isEmpty else { throw toolChoiceError(String(localized: "A required tool choice needs at least one tool.")) }
+            return tools
+        case let .function(selectedName):
+            guard let selected = tools.first(where: { $0.functionName == selectedName }) else {
+                let key: String.LocalizationValue = "The selected tool '\(selectedName)' is not available."
+                throw toolChoiceError(String(localized: key))
+            }
+            return [selected]
         }
     }
-}
 
-public extension ChatRequestBody {
-    enum Message: Sendable, Encodable {
-        case assistant(
-            content: MessageContent<String, [String]>? = nil,
-            toolCalls: [ToolCall]? = nil,
-            reasoning: String? = nil
-        )
+    var toolChoiceDirective: String? {
+        switch toolChoice {
+        case .required: "Call one of the available tools before answering the user."
+        case let .function(name): "Call the \(name) tool. Do not answer the user directly."
+        case .auto, nil: nil
+        }
+    }
 
-        case developer(
-            content: MessageContent<String, [String]>,
-            name: String? = nil
-        )
+    private func toolChoiceError(_ description: String) -> NSError {
+        NSError(domain: "ChatClientKit.ToolChoice", code: -1, userInfo: [NSLocalizedDescriptionKey: description])
+    }
 
-        case system(
-            content: MessageContent<String, [String]>,
-            name: String? = nil
-        )
+    public enum ToolChoice: Sendable, Equatable, Encodable {
+        case auto, required, function(name: String)
 
-        case tool(
-            content: MessageContent<String, [String]>,
-            toolCallID: String
-        )
+        private struct FunctionChoice: Encodable {
+            struct Name: Encodable { let name: String }
+            let type = "function", function: Name
+        }
 
-        case user(
-            content: MessageContent<String, [ContentPart]>,
-            name: String? = nil
-        )
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .auto: try container.encode("auto")
+            case .required: try container.encode("required")
+            case let .function(name): try container.encode(FunctionChoice(function: .init(name: name)))
+            }
+        }
+    }
+
+    public enum Message: Sendable, Encodable {
+        case assistant(content: MessageContent<String, [String]>? = nil, toolCalls: [ToolCall]? = nil, reasoning: String? = nil)
+        case developer(content: MessageContent<String, [String]>, name: String? = nil)
+        case system(content: MessageContent<String, [String]>, name: String? = nil)
+        case tool(content: MessageContent<String, [String]>, toolCallID: String)
+        case user(content: MessageContent<String, [ContentPart]>, name: String? = nil)
 
         var role: String {
             switch self {
@@ -130,13 +119,9 @@ public extension ChatRequestBody {
             }
         }
 
-        enum RootKey: String, CodingKey, Equatable {
-            case content
-            case name
-            case role
-            case reasoningContent = "reasoning_content"
-            case toolCallID = "tool_call_id"
-            case toolCalls = "tool_calls"
+        enum RootKey: String, CodingKey {
+            case content, name, role
+            case reasoningContent = "reasoning_content", toolCallID = "tool_call_id", toolCalls = "tool_calls"
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -144,24 +129,15 @@ public extension ChatRequestBody {
             try container.encode(role, forKey: .role)
             switch self {
             case let .assistant(content, toolCalls, reasoning):
-                // Reasoning is not transmitted by default: the OpenAI
-                // chat-completions wire schema rejects it on assistant turns,
-                // and providers like DeepSeek explicitly fail when prior
-                // reasoning is echoed back. Preserved-thinking models (Kimi
-                // K-series) require the opposite, so the request opts in via
-                // `ChatRequestBody.preservesReasoningContent`, delivered here
-                // through the encoder's userInfo.
+                // Reasoning is omitted by default: the OpenAI chat-completions schema rejects it
+                // and providers like DeepSeek fail on echoed reasoning. Preserved-thinking models
+                // (Kimi K-series) opt in via `preservesReasoningContent` through encoder userInfo.
                 try container.encodeIfPresent(content, forKey: .content)
                 try container.encodeIfPresent(toolCalls, forKey: .toolCalls)
-                if encoder.userInfo[.preservesReasoningContent] as? Bool == true,
-                   let reasoning, !reasoning.isEmpty
-                {
+                if encoder.userInfo[.preservesReasoningContent] as? Bool == true, let reasoning, !reasoning.isEmpty {
                     try container.encode(reasoning, forKey: .reasoningContent)
                 }
-            case let .developer(content, name):
-                try container.encode(content, forKey: .content)
-                try container.encodeIfPresent(name, forKey: .name)
-            case let .system(content, name):
+            case let .developer(content, name), let .system(content, name):
                 try container.encode(content, forKey: .content)
                 try container.encodeIfPresent(name, forKey: .name)
             case let .tool(content, toolCallID):
@@ -172,195 +148,106 @@ public extension ChatRequestBody {
                 try container.encodeIfPresent(name, forKey: .name)
             }
         }
-    }
-}
 
-public extension ChatRequestBody.Message {
-    enum MessageContent<SingleType: Encodable, PartsType: Encodable>: @unchecked Sendable, Encodable, SingleOrPartsEncodable {
-        case text(SingleType)
-        case parts(PartsType)
-
-        var encodableItem: Encodable {
-            switch self {
-            case let .text(single):
-                single
-            case let .parts(parts):
-                parts
-            }
-        }
-    }
-}
-
-public extension ChatRequestBody.Message {
-    enum ContentPart: Sendable, Encodable {
-        case text(String)
-
-        /// Data URL image content with optional detail hint.
-        case imageURL(URL, detail: ImageDetail? = nil)
-
-        /// Base64 audio payload with format (e.g. "wav").
-        case audioBase64(String, format: String)
-
-        enum RootKey: String, CodingKey {
-            case type
-            case text
-            case imageURL = "image_url"
-            case audio = "input_audio"
-        }
-
-        enum ImageKey: CodingKey {
-            case url
-            case detail
-        }
-
-        enum AudioKey: CodingKey {
-            case data
-            case format
-        }
-
-        public func encode(to encoder: any Encoder) throws {
-            var container = encoder.container(keyedBy: RootKey.self)
-            switch self {
-            case let .text(text):
-                try container.encode("text", forKey: .type)
-                try container.encode(text, forKey: .text)
-            case let .imageURL(url, detail):
-                try container.encode("image_url", forKey: .type)
-                var nestedContainer = container.nestedContainer(
-                    keyedBy: ImageKey.self, forKey: .imageURL
-                )
-                try nestedContainer.encode(url, forKey: .url)
-                if let detail {
-                    try nestedContainer.encode(detail, forKey: .detail)
+        public enum MessageContent<SingleType: Encodable, PartsType: Encodable>: @unchecked Sendable, Encodable {
+            case text(SingleType), parts(PartsType)
+            public func encode(to encoder: any Encoder) throws {
+                var container = encoder.singleValueContainer()
+                switch self {
+                case let .text(single): try container.encode(single)
+                case let .parts(parts): try container.encode(parts)
                 }
-            case let .audioBase64(data, format):
-                try container.encode("input_audio", forKey: .type)
-                var nestedContainer = container.nestedContainer(
-                    keyedBy: AudioKey.self,
-                    forKey: .audio
-                )
-                try nestedContainer.encode(data, forKey: .data)
-                try nestedContainer.encode(format, forKey: .format)
+            }
+        }
+
+        public enum ContentPart: Sendable, Encodable {
+            case text(String)
+            case imageURL(URL, detail: ImageDetail? = nil)
+            case audioBase64(String, format: String)
+
+            public enum ImageDetail: String, Sendable, Encodable { case auto, low, high }
+            enum RootKey: String, CodingKey { case type, text, imageURL = "image_url", audio = "input_audio" }
+            private struct ImagePayload: Encodable { let url: URL; let detail: ImageDetail? }
+            private struct AudioPayload: Encodable { let data: String; let format: String }
+
+            public func encode(to encoder: any Encoder) throws {
+                var container = encoder.container(keyedBy: RootKey.self)
+                switch self {
+                case let .text(text):
+                    try container.encode("text", forKey: .type)
+                    try container.encode(text, forKey: .text)
+                case let .imageURL(url, detail):
+                    try container.encode("image_url", forKey: .type)
+                    try container.encode(ImagePayload(url: url, detail: detail), forKey: .imageURL)
+                case let .audioBase64(data, format):
+                    try container.encode("input_audio", forKey: .type)
+                    try container.encode(AudioPayload(data: data, format: format), forKey: .audio)
+                }
+            }
+        }
+
+        public struct ToolCall: Sendable, Encodable {
+            public let id: String
+            public let type = "function"
+            public let function: Function
+            /// Provider-specific fields received with the call (see `ToolRequest.extraFields`),
+            /// encoded next to standard keys. Nil leaves only `id`, `type`, `function`.
+            public let extraFields: [String: AnyCodingValue]?
+
+            public struct Function: Sendable, Encodable {
+                public let name: String
+                public let arguments: String?
+                public init(name: String, arguments: String? = nil) {
+                    self.name = name; self.arguments = arguments
+                }
+            }
+
+            public init(id: String, function: Function, extraFields: [String: AnyCodingValue]? = nil) {
+                self.id = id
+                self.function = function
+                self.extraFields = (extraFields?.isEmpty ?? true) ? nil : extraFields
+            }
+
+            public func encode(to encoder: any Encoder) throws {
+                var container = encoder.container(keyedBy: ToolCallFieldKey.self)
+                try container.encode(id, forKey: .init("id"))
+                try container.encode(type, forKey: .init("type"))
+                try container.encode(function, forKey: .init("function"))
+                guard let extraFields else { return }
+                for key in extraFields.keys.sorted() where !ToolCallFieldKey.standardFields.contains(key) {
+                    try container.encode(extraFields[key]!, forKey: .init(key))
+                }
             }
         }
     }
-}
 
-public extension ChatRequestBody.Message.ContentPart {
-    enum ImageDetail: String, Sendable, Encodable {
-        case auto
-        case low
-        case high
-    }
-}
+    public enum Tool: Sendable, Encodable {
+        case function(name: String, description: String?, parameters: [String: AnyCodingValue]?, strict: Bool?)
 
-public extension ChatRequestBody.Message {
-    struct ToolCall: Sendable, Encodable {
-        public let id: String
-        public let type = "function"
-        public let function: Function
-        /// Provider-specific fields received with the call (see
-        /// `ToolRequest.extraFields`), encoded back next to the standard
-        /// keys. Nil leaves the payload exactly `id`, `type`, `function`.
-        public let extraFields: [String: AnyCodingValue]?
+        private struct Encoded: Encodable {
+            struct Payload: Encodable { let name: String; let description: String?; let parameters: [String: AnyCodingValue]?; let strict: Bool? }
+            let type = "function", function: Payload
+        }
 
-        public init(
-            id: String,
-            function: ChatRequestBody.Message.ToolCall.Function,
-            extraFields: [String: AnyCodingValue]? = nil
-        ) {
-            self.id = id
-            self.function = function
-            self.extraFields = (extraFields?.isEmpty ?? true) ? nil : extraFields
+        var functionName: String {
+            switch self { case let .function(name, _, _, _): name }
         }
 
         public func encode(to encoder: any Encoder) throws {
-            var container = encoder.container(keyedBy: ToolCallFieldKey.self)
-            try container.encode(id, forKey: .init("id"))
-            try container.encode(type, forKey: .init("type"))
-            try container.encode(function, forKey: .init("function"))
-            guard let extraFields else { return }
-            for key in extraFields.keys.sorted() where !ToolCallFieldKey.standardFields.contains(key) {
-                try container.encode(extraFields[key]!, forKey: .init(key))
-            }
-        }
-    }
-}
-
-public extension ChatRequestBody.Message.ToolCall {
-    struct Function: Sendable, Encodable {
-        public let name: String
-
-        public let arguments: String?
-
-        public init(
-            name: String,
-            arguments: String? = nil
-        ) {
-            self.name = name
-            self.arguments = arguments
-        }
-    }
-}
-
-public extension ChatRequestBody {
-    enum Tool: Sendable, Encodable {
-        case function(
-            name: String,
-            description: String?,
-            parameters: [String: AnyCodingValue]?,
-            strict: Bool?
-        )
-
-        enum RootKey: CodingKey {
-            case type
-            case function
-        }
-
-        enum FunctionKey: CodingKey {
-            case description
-            case name
-            case parameters
-            case strict
-        }
-
-        public func encode(to encoder: any Encoder) throws {
-            var container = encoder.container(keyedBy: RootKey.self)
+            var container = encoder.singleValueContainer()
             switch self {
-            case let .function(
-                name: name,
-                description: description,
-                parameters: parameters,
-                strict: strict
-            ):
-                try container.encode("function", forKey: .type)
-                var functionContainer = container.nestedContainer(
-                    keyedBy: FunctionKey.self,
-                    forKey: .function
-                )
-                try functionContainer.encode(name, forKey: .name)
-                try functionContainer.encodeIfPresent(description, forKey: .description)
-                try functionContainer.encodeIfPresent(parameters, forKey: .parameters)
-                try functionContainer.encodeIfPresent(strict, forKey: .strict)
+            case let .function(name, description, parameters, strict):
+                try container.encode(Encoded(function: .init(name: name, description: description, parameters: parameters, strict: strict)))
             }
         }
     }
 }
 
-public extension ChatRequestBody {
-    /// Returns a copy where adjacent assistant messages are merged into a single turn.
-    func mergingAdjacentAssistantMessages() -> ChatRequestBody {
-        var merged = ChatRequestBody(
-            messages: ChatRequest.mergeAssistantMessages(messages),
-            maxCompletionTokens: maxCompletionTokens,
-            stream: stream,
-            temperature: temperature,
-            tools: tools,
-            toolChoice: toolChoice
-        )
-        merged.model = model
-        merged.preservesReasoningContent = preservesReasoningContent
-        merged.stream = stream
-        return merged
+extension ChatRequestBody.Message.MessageContent where SingleType == String, PartsType == [String] {
+    var flattenedText: String {
+        switch self {
+        case let .text(text): text
+        case let .parts(parts): parts.joined(separator: "\n")
+        }
     }
 }
