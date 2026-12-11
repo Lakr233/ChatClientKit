@@ -1,263 +1,146 @@
-//
-//  RemoteCompletionsChatClientUnitTests.swift
-//  ChatClientKitTests
-//
-//  Created by Test Suite on 2025/11/10.
-//
-
 @testable import ChatClientKit
 import Foundation
-import ServerEvent
 import Testing
 
 struct RemoteCompletionsChatClientUnitTests {
     @Test
     func `URL request omits Authorization header when API key is empty`() throws {
-        let session = MockURLSession(result: .failure(TestError()))
-
-        let dependencies = RemoteChatClientDependencies(
-            session: session,
-            eventSourceFactory: DefaultEventSourceFactory(),
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteChatErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteCompletionsChatClient(
-            model: "gpt-test",
-            baseURL: "https://example.com",
-            path: "/v1/chat/completions",
-            apiKey: "",
-            additionalHeaders: ["cf-aig-authorization": "Bearer gateway-token"],
-            dependencies: dependencies
-        )
-
+        let client = TestHelpers.makeMockCompletionsClient(apiKey: "", additionalHeaders: ["cf-aig-authorization": "Bearer gateway-token"])
         let request = try client.makeURLRequest(body: ChatRequestBody(messages: [.user(content: .text("Hello"))]))
-
         #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(request.value(forHTTPHeaderField: "cf-aig-authorization") == "Bearer gateway-token")
     }
 
     @Test
     func `Chat completion request when server returns error throws decoded error`() async throws {
-        let errorJSON: [String: Any] = [
-            "status": 401,
-            "error": "unauthorized",
-            "message": "Invalid API key",
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: errorJSON)
-        let response = try URLResponse(
-            url: #require(URL(string: "https://example.com/v1/chat/completions")),
-            mimeType: "application/json",
-            expectedContentLength: responseData.count,
-            textEncodingName: nil
-        )
-        let session = MockCompletionsURLSession(result: .success((responseData, response)))
-
-        let dependencies = RemoteChatClientDependencies(
-            session: session,
-            eventSourceFactory: DefaultEventSourceFactory(),
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteChatErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteCompletionsChatClient(
-            model: "gpt-test",
-            baseURL: "https://example.com",
-            path: "/v1/chat/completions",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let request = ChatRequestBody(messages: [
-            .user(content: .text("Hello")),
-        ])
-
-        do {
-            let response = try await client.chat(body: request)
-            if client.collectedErrors != nil { throw NSError() }
-            Issue.record("Expected error to be thrown: \(response)")
-        } catch {
-            // good
-        }
+        let errorData = Data(#"{"status":401,"error":"unauthorized","message":"Invalid API key"}"#.utf8)
+        let client = TestHelpers.makeMockCompletionsClient(events: [.error(EventSourceError.connectionError(statusCode: 401, response: errorData)), .closed])
+        _ = try await client.chat(body: ChatRequestBody(messages: [.user(content: .text("Hello"))]))
+        #expect(client.collectedErrors == "Invalid API key")
     }
 
     @Test
     func `Streaming chat completion request emits reasoning and tool calls`() async throws {
-        let session = MockCompletionsURLSession(result: .failure(CompletionsTestError()))
-        let eventFactory = MockCompletionsEventSourceFactory()
+        let client = TestHelpers.makeMockCompletionsClient(events: TestHelpers.sseEvents(from: [
+            #"{"choices":[{"delta":{"content":"<think>internal</think>Visible"}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"foo","arguments":"{\"value\":"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]}}]}"#,
+        ]))
 
-        let reasoningChunk = #"{"choices":[{"delta":{"content":"<think>internal</think>Visible"}}]}"#
-        let toolChunkPart1 = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"foo","arguments":"{\"value\":"}}]}}]}"#
-        let toolChunkPart2 = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]}}]}"#
+        let received = try await TestHelpers.collectChunks(from: client.streamingChat(body: ChatRequestBody(messages: [.user(content: .text("Hello"))])))
+        #expect(received.compactMap(\.reasoningValue).first == "internal")
+        #expect(received.compactMap(\.textValue).last == "Visible")
+        let toolCall = try #require(received.compactMap(\.toolValue).first)
+        #expect(toolCall.name == "foo" && toolCall.args == #"{"value":42}"#)
 
-        eventFactory.recordedEvents = [
-            .open,
-            .event(CompletionsTestEvent(data: reasoningChunk)),
-            .event(CompletionsTestEvent(data: toolChunkPart1)),
-            .event(CompletionsTestEvent(data: toolChunkPart2)),
-            .closed,
-        ]
-
-        let dependencies = RemoteChatClientDependencies(
-            session: session,
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteChatErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
-        )
-
-        let client = RemoteCompletionsChatClient(
-            model: "gpt-test",
-            baseURL: "https://example.com",
-            path: "/v1/chat/completions",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
-
-        let request = ChatRequestBody(messages: [
-            .user(content: .text("Hello")),
-        ])
-
-        let stream = try await client.streamingChat(body: request)
-
-        var received: [ChatResponseChunk] = []
-        for try await element in stream {
-            received.append(element)
-        }
-
-        let reasoningDelta = received.compactMap(\.reasoningValue).first
-        #expect(reasoningDelta == "internal")
-
-        let contentDelta = received.compactMap(\.textValue).last
-        #expect(contentDelta == "Visible")
-
-        let toolCall = received.compactMap(\.toolValue).first
-        #expect(toolCall?.name == "foo")
-        #expect(toolCall?.args == "{\"value\":42}")
-
-        let capturedRequest = try #require(eventFactory.lastRequest)
-        let bodyData = try #require(capturedRequest.httpBody)
-        let bodyJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let bodyJSON = try TestHelpers.jsonObject(from: #require(client.mockEventFactory?.lastRequest))
         #expect(bodyJSON["stream"] as? Bool == true)
     }
 
     @Test
     func `Streaming chat completion forwards explicit reasoning field`() async throws {
-        let session = MockCompletionsURLSession(result: .failure(CompletionsTestError()))
-        let eventFactory = MockCompletionsEventSourceFactory()
-
-        let reasoningChunk = #"{"choices":[{"delta":{"reasoning":"plan","content":"Visible answer"}}]}"#
-
-        eventFactory.recordedEvents = [
-            .open,
-            .event(CompletionsTestEvent(data: reasoningChunk)),
-            .closed,
-        ]
-
-        let dependencies = RemoteChatClientDependencies(
-            session: session,
-            eventSourceFactory: eventFactory,
-            responseDecoderFactory: { JSONDecoderWrapper() },
-            chunkDecoderFactory: { JSONDecoderWrapper() },
-            errorExtractor: RemoteChatErrorExtractor(),
-            reasoningParser: CompletionReasoningDecoder(),
-            requestSanitizer: RequestSanitizer()
+        let received = try await TestHelpers.streamCompletionsChunks(
+            payloads: [#"{"choices":[{"delta":{"reasoning":"plan","content":"Visible answer"}}]}"#],
+            body: ChatRequestBody(messages: [.user(content: .text("Hello"))]), includeDone: false
         )
+        #expect(received.compactMap(\.reasoningValue).first == "plan")
+        #expect(received.compactMap(\.textValue).first == "Visible answer")
+    }
+}
 
-        let client = RemoteCompletionsChatClient(
-            model: "gpt-test",
-            baseURL: "https://example.com",
-            path: "/v1/chat/completions",
-            apiKey: TestHelpers.requireAPIKey(),
-            dependencies: dependencies
-        )
+/// Provider-specific tool-call fields, such as Gemini's `extra_content.google.thought_signature`,
+/// must survive parsing and be echoed back unchanged on the follow-up request.
+struct ToolCallExtraFieldsTests {
+    static let signature = "CsQBAXLI2nw+test/signature=="
+    static let extraContent: [String: AnyCodingValue] = ["extra_content": ["google": ["thought_signature": .string(signature)]]]
 
-        let request = ChatRequestBody(messages: [
-            .user(content: .text("Hello")),
+    @Test
+    func `Streamed tool call keeps provider extra fields`() async throws {
+        let chunks = try await TestHelpers.streamCompletionsChunks(payloads: [
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"foo","arguments":"{\"value\":"},"extra_content":{"google":{"thought_signature":"\#(Self.signature)"}}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"bar","arguments":"{}"}}]}}]}"#,
+        ], model: "gemini-test", includeDone: false)
+
+        let calls = chunks.compactMap(\.toolValue)
+        #expect(calls.count == 2)
+        let first = try #require(calls.first)
+        #expect(first.id == "call_1" && first.args == #"{"value":42}"#)
+        #expect(first.extraFields == Self.extraContent)
+        // Gemini signs only the first call of a step; the next one stays clean.
+        #expect(calls.last?.extraFields == nil)
+    }
+
+    @Test
+    func `Non-streamed tool call keeps provider extra fields`() throws {
+        let json = #"{"choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"foo","arguments":"{}"},"extra_content":{"google":{"thought_signature":"\#(Self.signature)"}}}]}}]}"#
+        let chunks = try RemoteCompletionsChatResponseDecoder().decodeResponse(from: Data(json.utf8))
+        let call = try #require(chunks.compactMap(\.toolValue).first)
+        #expect(call.extraFields == Self.extraContent)
+    }
+
+    @Test
+    func `Follow-up request echoes provider extra fields unchanged`() throws {
+        let request = ToolRequest(id: "call_1", name: "foo", args: "{}", extraFields: Self.extraContent)
+        let body = ChatRequestBody(messages: [
+            .user(content: .text("Hi")),
+            .assistant(toolCalls: [.init(id: request.id, function: .init(name: request.name, arguments: request.args), extraFields: request.extraFields)]),
+            .tool(content: .text("ok"), toolCallID: request.id),
         ])
 
-        let stream = try await client.streamingChat(body: request)
+        let urlRequest = try TestHelpers.makeMockCompletionsClient(model: "gemini-test", apiKey: "").makeURLRequest(body: body)
+        let json = try TestHelpers.jsonObject(from: urlRequest)
+        let messages = try #require(json["messages"] as? [[String: Any]])
+        let assistant = try #require(messages.first { $0["role"] as? String == "assistant" })
+        let toolCall = try #require((assistant["tool_calls"] as? [[String: Any]])?.first)
+        let google = try #require((toolCall["extra_content"] as? [String: Any])?["google"] as? [String: Any])
+        #expect(google["thought_signature"] as? String == Self.signature)
+        #expect(toolCall["id"] as? String == "call_1" && toolCall["type"] as? String == "function")
+    }
 
-        var received: [ChatResponseChunk] = []
-        for try await element in stream {
-            received.append(element)
-        }
+    @Test
+    func `Tool call without extra fields encodes exactly as before`() throws {
+        // Compare in the form requests are sent: key order is unspecified without sortedKeys.
+        let encoder = JSONEncoder.stableRequestEncoder
+        let callData = try encoder.encode(ChatRequestBody.Message.ToolCall(id: "call_1", function: .init(name: "foo", arguments: #"{"value":42}"#)))
+        let legacyData = try encoder.encode(LegacyToolCall(id: "call_1", function: .init(name: "foo", arguments: #"{"value":42}"#)))
+        #expect(callData == legacyData)
+        let noArgsData = try encoder.encode(ChatRequestBody.Message.ToolCall(id: "call_2", function: .init(name: "bar")))
+        let legacyNoArgsData = try encoder.encode(LegacyToolCall(id: "call_2", function: .init(name: "bar", arguments: nil)))
+        #expect(noArgsData == legacyNoArgsData)
+        #expect(ChatRequestBody.Message.ToolCall(id: "call_1", function: .init(name: "foo"), extraFields: [:]).extraFields == nil)
+    }
 
-        let reasoningDelta = received.compactMap(\.reasoningValue).first
-        #expect(reasoningDelta == "plan")
+    @Test
+    func `Stored ToolRequest JSON omits extra fields`() throws {
+        let plain = ToolRequest(id: "call_1", name: "foo", args: "{}")
+        let signed = ToolRequest(id: "call_1", name: "foo", args: "{}", extraFields: Self.extraContent)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let signedData = try encoder.encode(signed), plainData = try encoder.encode(plain)
+        #expect(signedData == plainData)
+        let object = try TestHelpers.jsonObject(from: signedData)
+        #expect(Set(object.keys) == ["id", "name", "args"])
 
-        let contentDelta = received.compactMap(\.textValue).first
-        #expect(contentDelta == "Visible answer")
+        let decoded = try JSONDecoder().decode(ToolRequest.self, from: signedData)
+        #expect(decoded == plain && decoded.extraFields == nil)
+    }
+
+    @Test
+    func `Argument repair and request normalization keep extra fields`() {
+        let repaired = ToolCallArgumentRepair.normalize(request: ToolRequest(id: "call_1", name: "foo", args: "", extraFields: Self.extraContent), using: nil)
+        #expect(repaired.args == "{}" && repaired.extraFields == Self.extraContent)
+
+        let calls = ToolCallArgumentRepair.normalize(toolCalls: [.init(id: "call_1", function: .init(name: "foo", arguments: ""), extraFields: Self.extraContent)], using: nil)
+        #expect(calls?.first?.extraFields == Self.extraContent)
+
+        let normalized = ChatRequest.normalizeToolCalls([.init(id: " call_1 ", function: .init(name: "foo", arguments: "{}"), extraFields: Self.extraContent)])
+        #expect(normalized?.first?.extraFields == Self.extraContent)
     }
 }
 
-// MARK: - Test Doubles
-
-class MockCompletionsURLSession: URLSessioning, @unchecked Sendable {
-    var result: Result<(Data, URLResponse), Swift.Error>
-    private(set) var lastRequest: URLRequest?
-
-    init(result: Result<(Data, URLResponse), Swift.Error>) {
-        self.result = result
-    }
-
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        lastRequest = request
-        return try result.get()
-    }
+/// Mirror of the tool-call payload before extra fields existed; its synthesized encoding is the wire format other providers already accept.
+private struct LegacyToolCall: Encodable {
+    struct Function: Encodable { let name: String; let arguments: String? }
+    let id: String; let type = "function"; let function: Function
 }
-
-class MockCompletionsEventSourceFactory: EventSourceProducing, @unchecked Sendable {
-    var recordedEvents: [EventSource.EventType] = []
-    private(set) var lastRequest: URLRequest?
-
-    func makeDataTask(for request: URLRequest) -> EventStreamTask {
-        lastRequest = request
-        return MockCompletionsEventStreamTask(recordedEvents: recordedEvents)
-    }
-}
-
-struct MockCompletionsEventStreamTask: EventStreamTask {
-    let recordedEvents: [EventSource.EventType]
-
-    func events() -> AsyncStream<EventSource.EventType> {
-        AsyncStream { continuation in
-            for event in recordedEvents {
-                continuation.yield(event)
-            }
-            continuation.finish()
-        }
-    }
-}
-
-struct CompletionsTestEvent: EVEvent {
-    var id: String?
-    var event: String?
-    var data: String?
-    var other: [String: String]?
-    var time: String?
-
-    init(
-        id: String? = nil,
-        event: String? = nil,
-        data: String? = nil,
-        other: [String: String]? = nil,
-        time: String? = nil
-    ) {
-        self.id = id
-        self.event = event
-        self.data = data
-        self.other = other
-        self.time = time
-    }
-}
-
-struct CompletionsTestError: Swift.Error {}

@@ -1,15 +1,7 @@
-//
-//  ServerEvent.swift
-//  EventSource
-//
-//  Copyright © 2023 Firdavs Khaydarov (Recouse). All rights reserved.
-//  Licensed under the MIT License.
-//
+// Copyright © 2023 Firdavs Khaydarov (Recouse). MIT License.
 
 import Foundation
 
-/// Protocol for defining a basic event structure. It is used by the ``EventParser``
-/// and should be implemented as a custom type when a custom ``EventParser`` is required.
 public protocol EVEvent: Sendable {
     var id: String? { get }
     var event: String? { get }
@@ -19,33 +11,16 @@ public protocol EVEvent: Sendable {
 }
 
 public extension EVEvent {
-    /// Checks if all event fields are empty.
     var isEmpty: Bool {
-        if let id, !id.isEmpty {
-            return false
-        }
-
-        if let event, !event.isEmpty {
-            return false
-        }
-
-        if let data, !data.isEmpty {
-            return false
-        }
-
-        if let other, !other.isEmpty {
-            return false
-        }
-
-        if let time, !time.isEmpty {
-            return false
-        }
-
-        return true
+        (id?.isEmpty ?? true) && (event?.isEmpty ?? true) && (data?.isEmpty ?? true)
+            && (other?.isEmpty ?? true) && (time?.isEmpty ?? true)
     }
 }
 
-/// Default implementation of ``EventSourceEvent`` used in the package.
+public protocol EventParser: Sendable {
+    mutating func parse(_ data: Data) -> [EVEvent]
+}
+
 public struct ServerSentEvent: EVEvent {
     public var id: String?
     public var event: String?
@@ -53,13 +28,7 @@ public struct ServerSentEvent: EVEvent {
     public var other: [String: String]?
     public var time: String?
 
-    public init(
-        id: String? = nil,
-        event: String? = nil,
-        data: String? = nil,
-        other: [String: String]? = nil,
-        time: String? = nil
-    ) {
+    public init(id: String? = nil, event: String? = nil, data: String? = nil, other: [String: String]? = nil, time: String? = nil) {
         self.id = id
         self.event = event
         self.data = data
@@ -68,80 +37,79 @@ public struct ServerSentEvent: EVEvent {
     }
 
     public static func parse(from data: Data, mode: EventSource.Mode = .default) -> ServerSentEvent? {
-        let rows: [Data] = switch mode {
-        case .default:
-            data.split(separator: ServerEventParser.lf) // Separate event fields
-        case .dataOnly:
-            [data] // Do not split data in data-only mode
-        }
-
+        let rows = mode == .default ? data.split(separator: ServerEventParser.lf) : [data]
         var message = ServerSentEvent()
 
         for row in rows {
-            // Skip the line if it is empty or it starts with a colon character
             if row.isEmpty || row.first == ServerEventParser.colon {
                 continue
             }
 
+            // Keep default `omittingEmptySubsequences: true` so bare `field:` yields `nil` rather than `""`.
             let keyValue = row.split(separator: ServerEventParser.colon, maxSplits: 1)
-            let key = keyValue[0].utf8String
-
-            // If value starts with a SPACE character, remove it from value
-            let valueString = keyValue[safe: 1]?.utf8String
-            let value = if let valueString, valueString.hasPrefix(" ") {
-                String(valueString.dropFirst())
-            } else {
-                valueString
-            }
+            let key = String(decoding: keyValue[0], as: UTF8.self)
+            // Per SSE spec, strip at most one leading ASCII space from the field value.
+            let rawValue = keyValue.count > 1 ? String(decoding: keyValue[1], as: UTF8.self) : nil
+            let value = rawValue.map { $0.hasPrefix(" ") ? String($0.dropFirst()) : $0 }
 
             switch key {
-            case "id":
-                message.id = value
-            case "event":
-                message.event = value
-            case "data":
-                if let existingData = message.data {
-                    message.data = existingData + "\n" + (value ?? "")
-                } else {
-                    message.data = value
-                }
-            case "time":
-                message.time = value
+            case "id": message.id = value
+            case "event": message.event = value
+            case "data": message.data = message.data.map { $0 + "\n" + (value ?? "") } ?? value
+            case "time": message.time = value
             default:
-                // If the line is not empty but does not contain a colon character
-                // add it to the other fields using the whole line as the field name,
-                // and the empty string as the field value.
-                if row.contains(ServerEventParser.colon) == false {
-                    let string = row.utf8String
-                    if var other = message.other {
-                        other[string] = ""
-                        message.other = other
+                // Non-empty lines without a colon record the whole line as an `other` key with an empty value.
+                if !row.contains(ServerEventParser.colon) {
+                    if message.other == nil {
+                        message.other = [key: ""]
                     } else {
-                        message.other = [string: ""]
+                        message.other?[key] = ""
                     }
                 }
             }
         }
 
-        if message.isEmpty {
-            return nil
-        }
-
-        return message
+        return message.isEmpty ? nil : message
     }
 }
 
-extension Data {
-    var utf8String: String {
-        String(decoding: self, as: UTF8.self)
-    }
-}
+struct ServerEventParser: EventParser {
+    fileprivate static let lf: UInt8 = 0x0A
+    private static let cr: UInt8 = 0x0D
+    fileprivate static let colon: UInt8 = 0x3A
+    private static let separators: [[UInt8]] = [[lf, lf], [cr, lf, cr, lf]]
 
-extension Array {
-    subscript(safe index: Int) -> Element? {
-        guard index >= 0, index < endIndex else {
-            return nil
+    let mode: EventSource.Mode
+    private var buffer = Data()
+
+    init(mode: EventSource.Mode = .default) {
+        self.mode = mode
+    }
+
+    mutating func parse(_ data: Data) -> [EVEvent] {
+        buffer.append(data)
+        guard let (separator, lastRange) = Self.separators
+            .compactMap({ sep in buffer.lastRange(of: sep).map { (sep, $0) } })
+            .max(by: { $0.1.upperBound < $1.1.upperBound })
+        else { return [] }
+
+        let complete = buffer[..<lastRange.upperBound]
+        buffer = Data(buffer[lastRange.upperBound...])
+        return complete.split(separator: separator).compactMap { ServerSentEvent.parse(from: Self.clean($0), mode: mode) }
+    }
+
+    private static func clean(_ messageData: Data) -> Data {
+        var cleanData = messageData
+        while let last = cleanData.last, last == cr || last == lf {
+            cleanData = cleanData.dropLast()
         }
-        return self[index]
+        let cleanedLines = cleanData.split(separator: lf).map { line -> Data in
+            var trimmed = line.drop(while: { $0 == cr })
+            while trimmed.last == cr {
+                trimmed = trimmed.dropLast()
+            }
+            return trimmed
+        }
+        return Data(cleanedLines.joined(separator: [lf]))
     }
 }

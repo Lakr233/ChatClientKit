@@ -6,12 +6,65 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import shutil
 from pathlib import Path
 
+_BARE_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 
-def die(message: str) -> None:
-    raise SystemExit(f"[!] {message}")
+COMMON_PLATFORM = {
+    "CODE_SIGN_STYLE": "Automatic", "COMPILER_INDEX_STORE_ENABLE": "NO",
+    "IPHONEOS_DEPLOYMENT_TARGET": "17.0", "MACOSX_DEPLOYMENT_TARGET": "14.0",
+    "SDKROOT": "auto", "SUPPORTED_PLATFORMS": "macosx iphoneos iphonesimulator",
+    "SUPPORTS_MACCATALYST": "YES",
+    "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
+    "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD": "NO",
+}
+
+PROJECT_COMMON = {**COMMON_PLATFORM, "ALWAYS_SEARCH_USER_PATHS": "NO", "CLANG_ENABLE_MODULES": "YES"}
+
+# Target-only settings: keep BUILD_LIBRARY_FOR_DISTRIBUTION and SWIFT_VERSION 6.0 off
+# the project level so static SwiftPM dependencies do not inherit library evolution.
+TARGET_COMMON = {
+    **COMMON_PLATFORM,
+    "ALLOW_TARGET_PLATFORM_SPECIALIZATION": "YES", "APPLICATION_EXTENSION_API_ONLY": "NO",
+    "BUILD_LIBRARY_FOR_DISTRIBUTION": "YES", "COPY_PHASE_STRIP": "NO",
+    "CURRENT_PROJECT_VERSION": "1", "DEFINES_MODULE": "YES",
+    "DYLIB_COMPATIBILITY_VERSION": "1", "DYLIB_CURRENT_VERSION": "1",
+    "DYLIB_INSTALL_NAME_BASE": "@rpath", "ENABLE_MODULE_VERIFIER": "NO",
+    "GENERATE_INFOPLIST_FILE": "YES", "INFOPLIST_KEY_CFBundleDisplayName": "ChatClientKit",
+    "INSTALL_PATH": "$(LOCAL_LIBRARY_DIR)/Frameworks",
+    "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/Frameworks @loader_path/Frameworks",
+    "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "$(inherited) @executable_path/../Frameworks @loader_path/Frameworks",
+    "MACH_O_TYPE": "mh_dylib", "MARKETING_VERSION": "1.0.0",
+    "OTHER_SWIFT_FLAGS": "$(inherited) -Xfrontend -no-clang-module-breadcrumbs",
+    "PRODUCT_BUNDLE_IDENTIFIER": "wiki.qaq.ChatClientKit",
+    "PRODUCT_MODULE_NAME": "ChatClientKit", "PRODUCT_NAME": "ChatClientKit",
+    "SKIP_INSTALL": "NO", "STRIP_INSTALLED_PRODUCT": "YES", "STRIP_STYLE": "non-global",
+    "SWIFT_EMIT_LOC_STRINGS": "NO", "SWIFT_INSTALL_OBJC_HEADER": "NO",
+    "SWIFT_SERIALIZE_DEBUGGING_OPTIONS": "NO", "SWIFT_VERSION": "6.0",
+    "TARGETED_DEVICE_FAMILY": "1,2",
+}
+
+PRODUCTS = [
+    ("MLX", "pkg-mlx-swift"), ("MLXLLM", "pkg-mlx-swift-lm"), ("MLXVLM", "pkg-mlx-swift-lm"),
+    ("MLXLMCommon", "pkg-mlx-swift-lm"), ("Tokenizers", "pkg-swift-tokenizers"),
+]
+
+SCHEME_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="2630" version="1.7">
+   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES" buildArchitectures="Automatic">
+      <BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">
+         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="{target_id}" BuildableName="ChatClientKit.framework" BlueprintName="ChatClientKit" ReferencedContainer="container:ChatClientKit.xcodeproj"/>
+      </BuildActionEntry></BuildActionEntries>
+   </BuildAction>
+   <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES" shouldAutocreateTestPlan="YES"/>
+   <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="YES"/>
+   <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES"/>
+   <AnalyzeAction buildConfiguration="Debug"/>
+   <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
+</Scheme>
+"""
 
 
 def write_text(path: Path, content: str) -> None:
@@ -23,519 +76,111 @@ def xid(*parts: str) -> str:
     return hashlib.md5("|".join(parts).encode()).hexdigest()[:24].upper()
 
 
+def plist_atom(value: object) -> str:
+    text = str(value)
+    if _BARE_RE.match(text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def dump_pbxproj(value: object, level: int = 0) -> str:
+    indent, inner = "\t" * level, "\t" * (level + 1)
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        body = "\n".join(f"{inner}{plist_atom(k)} = {dump_pbxproj(v, level + 1)};" for k, v in value.items())
+        return f"{{\n{body}\n{indent}}}"
+    if isinstance(value, list):
+        if not value:
+            return "()"
+        body = "\n".join(f"{inner}{dump_pbxproj(item, level + 1)}," for item in value)
+        return f"(\n{body}\n{indent})"
+    return plist_atom(value)
+
+
 def parse_upstream_versions(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+    pairs = (line.strip().split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line and not line.lstrip().startswith("#"))
+    return {k.strip(): v.strip() for k, v in pairs}
 
 
-def copy_chatclientkit_sources(src: Path, dest: Path) -> None:
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest)
-
-
-def write_xcode_scheme(path: Path, target_id: str) -> None:
-    write_text(
-        path,
-        """<?xml version="1.0" encoding="UTF-8"?>
-<Scheme
-   LastUpgradeVersion = "2630"
-   version = "1.7">
-   <BuildAction
-      parallelizeBuildables = "YES"
-      buildImplicitDependencies = "YES"
-      buildArchitectures = "Automatic">
-      <BuildActionEntries>
-         <BuildActionEntry
-            buildForTesting = "YES"
-            buildForRunning = "YES"
-            buildForProfiling = "YES"
-            buildForArchiving = "YES"
-            buildForAnalyzing = "YES">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "TARGET_ID"
-               BuildableName = "ChatClientKit.framework"
-               BlueprintName = "ChatClientKit"
-               ReferencedContainer = "container:ChatClientKit.xcodeproj">
-            </BuildableReference>
-         </BuildActionEntry>
-      </BuildActionEntries>
-   </BuildAction>
-   <TestAction
-      buildConfiguration = "Debug"
-      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
-      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
-      shouldUseLaunchSchemeArgsEnv = "YES"
-      shouldAutocreateTestPlan = "YES">
-   </TestAction>
-   <LaunchAction
-      buildConfiguration = "Debug"
-      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
-      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
-      launchStyle = "0"
-      useCustomWorkingDirectory = "NO"
-      ignoresPersistentStateOnLaunch = "NO"
-      debugDocumentVersioning = "YES"
-      debugServiceExtension = "internal"
-      allowLocationSimulation = "YES">
-   </LaunchAction>
-   <ProfileAction
-      buildConfiguration = "Release"
-      shouldUseLaunchSchemeArgsEnv = "YES"
-      savedToolIdentifier = ""
-      useCustomWorkingDirectory = "NO"
-      debugDocumentVersioning = "YES">
-   </ProfileAction>
-   <AnalyzeAction
-      buildConfiguration = "Debug">
-   </AnalyzeAction>
-   <ArchiveAction
-      buildConfiguration = "Release"
-      revealArchiveInOrganizer = "YES">
-   </ArchiveAction>
-</Scheme>
-""".replace("TARGET_ID", target_id),
-    )
-
-
-def format_settings(settings: dict[str, str], indent: str = "\t\t\t\t") -> str:
-    return "\n".join(f"{indent}{key} = {value};" for key, value in settings.items())
-
-
-def write_xcode_project(
-    root: Path,
-    mlx_swift_lm_dir: Path,
-    versions: dict[str, str],
-) -> None:
+def write_xcode_project(root: Path, mlx_swift_lm_dir: Path, versions: dict[str, str]) -> None:
     project_dir = root / "build" / "ChatClientKit.xcodeproj"
     mlx_lm_rel = Path(os.path.relpath(mlx_swift_lm_dir, project_dir.parent)).as_posix()
+    phase = lambda isa, files=None: {"isa": isa, "buildActionMask": 2147483647, "files": files or [], "runOnlyForDeploymentPostprocessing": 0}
+    cfg = lambda name, settings: {"isa": "XCBuildConfiguration", "buildSettings": settings, "name": name}
+    cfg_list = lambda *ids: {"isa": "XCConfigurationList", "buildConfigurations": list(ids), "defaultConfigurationIsVisible": 0, "defaultConfigurationName": "Release"}
+    remote_pkg = lambda url, ver: {"isa": "XCRemoteSwiftPackageReference", "repositoryURL": url, "requirement": {"kind": "exactVersion", "version": ver}}
 
-    mlx_swift_repo = versions["MLX_SWIFT_REPO"]
-    mlx_swift_version = versions["MLX_SWIFT_VERSION"]
-    tokenizers_repo = versions["SWIFT_TOKENIZERS_REPO"]
-    tokenizers_version = versions["SWIFT_TOKENIZERS_VERSION"]
-
-    project_id = xid("project")
-    target_id = xid("target")
-    product_id = xid("product")
-    main_group_id = xid("main-group")
-    products_group_id = xid("products-group")
-    sources_phase_id = xid("sources-phase")
-    frameworks_phase_id = xid("frameworks-phase")
-    resources_phase_id = xid("resources-phase")
-    headers_phase_id = xid("headers-phase")
-    project_config_list_id = xid("project-config-list")
-    target_config_list_id = xid("target-config-list")
-    project_debug_id = xid("project-debug")
-    project_release_id = xid("project-release")
-    target_debug_id = xid("target-debug")
-    target_release_id = xid("target-release")
-    sources_group_id = xid("sync-sources")
-
-    pkg_mlx_lm_id = xid("pkg-mlx-swift-lm")
-    pkg_mlx_swift_id = xid("pkg-mlx-swift")
-    pkg_tokenizers_id = xid("pkg-swift-tokenizers")
-
-    products = [
-        ("MLX", pkg_mlx_swift_id),
-        ("MLXLLM", pkg_mlx_lm_id),
-        ("MLXVLM", pkg_mlx_lm_id),
-        ("MLXLMCommon", pkg_mlx_lm_id),
-        ("Tokenizers", pkg_tokenizers_id),
-    ]
-
-    dep_ids = {name: xid("dep", name) for name, _ in products}
-    build_file_ids = {name: xid("build-file", name) for name, _ in products}
-
-    # Keep project-level settings minimal so SwiftPM package dependencies keep
-    # their own Swift language mode and do not inherit BUILD_LIBRARY_FOR_DISTRIBUTION.
-    project_common = {
-        "ALWAYS_SEARCH_USER_PATHS": "NO",
-        "CLANG_ENABLE_MODULES": "YES",
-        "CODE_SIGN_STYLE": "Automatic",
-        "COMPILER_INDEX_STORE_ENABLE": "NO",
-        "IPHONEOS_DEPLOYMENT_TARGET": "17.0",
-        "MACOSX_DEPLOYMENT_TARGET": "14.0",
-        "SDKROOT": "auto",
-        "SUPPORTED_PLATFORMS": '"macosx iphoneos iphonesimulator"',
-        "SUPPORTS_MACCATALYST": "YES",
-        "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
-        "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD": "NO",
+    objects: dict[str, object] = {
+        xid("product"): {"isa": "PBXFileReference", "explicitFileType": "wrapper.framework", "includeInIndex": 0, "path": "ChatClientKit.framework", "sourceTree": "BUILT_PRODUCTS_DIR"},
+        xid("sync-sources"): {"isa": "PBXFileSystemSynchronizedRootGroup", "path": "src/ChatClientKit", "sourceTree": "<group>"},
+        xid("main-group"): {"isa": "PBXGroup", "children": [xid("sync-sources"), xid("products-group")], "sourceTree": "<group>"},
+        xid("products-group"): {"isa": "PBXGroup", "children": [xid("product")], "name": "Products", "sourceTree": "<group>"},
+        xid("headers-phase"): phase("PBXHeadersBuildPhase"),
+        xid("sources-phase"): phase("PBXSourcesBuildPhase"),
+        xid("frameworks-phase"): phase("PBXFrameworksBuildPhase", [xid("build-file", name) for name, _ in PRODUCTS]),
+        xid("resources-phase"): phase("PBXResourcesBuildPhase"),
+        xid("target"): {
+            "isa": "PBXNativeTarget", "name": "ChatClientKit", "productName": "ChatClientKit",
+            "buildConfigurationList": xid("target-config-list"),
+            "buildPhases": [xid("headers-phase"), xid("sources-phase"), xid("frameworks-phase"), xid("resources-phase")],
+            "buildRules": [], "dependencies": [],
+            "fileSystemSynchronizedGroups": [xid("sync-sources")],
+            "packageProductDependencies": [xid("dep", name) for name, _ in PRODUCTS],
+            "productReference": xid("product"), "productType": "com.apple.product-type.framework",
+        },
+        xid("project"): {
+            "isa": "PBXProject", "developmentRegion": "en", "hasScannedForEncodings": 0,
+            "attributes": {"BuildIndependentTargetsInParallel": 1, "LastUpgradeCheck": 2630},
+            "buildConfigurationList": xid("project-config-list"),
+            "knownRegions": ["en", "Base"], "mainGroup": xid("main-group"),
+            "minimizedProjectReferenceProxies": 1, "preferredProjectObjectVersion": 77,
+            "packageReferences": [xid("pkg-mlx-swift-lm"), xid("pkg-mlx-swift"), xid("pkg-swift-tokenizers")],
+            "productRefGroup": xid("products-group"), "projectDirPath": "", "projectRoot": "",
+            "targets": [xid("target")],
+        },
+        xid("project-debug"): cfg("Debug", {**PROJECT_COMMON, "DEBUG_INFORMATION_FORMAT": "dwarf", "ENABLE_TESTABILITY": "YES", "GCC_OPTIMIZATION_LEVEL": "0", "MTL_ENABLE_DEBUG_INFO": "INCLUDE_SOURCE", "ONLY_ACTIVE_ARCH": "YES", "SWIFT_OPTIMIZATION_LEVEL": "-Onone"}),
+        xid("project-release"): cfg("Release", {**PROJECT_COMMON, "DEBUG_INFORMATION_FORMAT": "dwarf-with-dsym", "MTL_ENABLE_DEBUG_INFO": "NO", "VALIDATE_PRODUCT": "YES"}),
+        xid("target-debug"): cfg("Debug", {**TARGET_COMMON, "DEBUG_INFORMATION_FORMAT": "dwarf", "ENABLE_TESTABILITY": "YES", "ONLY_ACTIVE_ARCH": "YES", "STRIP_INSTALLED_PRODUCT": "NO", "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG $(inherited)", "SWIFT_OPTIMIZATION_LEVEL": "-Onone"}),
+        xid("target-release"): cfg("Release", {**TARGET_COMMON, "DEBUG_INFORMATION_FORMAT": "dwarf-with-dsym", "DEPLOYMENT_POSTPROCESSING": "YES", "SWIFT_COMPILATION_MODE": "wholemodule", "SWIFT_OPTIMIZATION_LEVEL": "-O", "VALIDATE_PRODUCT": "YES"}),
+        xid("project-config-list"): cfg_list(xid("project-debug"), xid("project-release")),
+        xid("target-config-list"): cfg_list(xid("target-debug"), xid("target-release")),
+        xid("pkg-mlx-swift-lm"): {"isa": "XCLocalSwiftPackageReference", "relativePath": mlx_lm_rel},
+        xid("pkg-mlx-swift"): remote_pkg(versions["MLX_SWIFT_REPO"], versions["MLX_SWIFT_VERSION"]),
+        xid("pkg-swift-tokenizers"): remote_pkg(versions["SWIFT_TOKENIZERS_REPO"], versions["SWIFT_TOKENIZERS_VERSION"]),
     }
-    project_debug = format_settings({
-        **project_common,
-        "DEBUG_INFORMATION_FORMAT": "dwarf",
-        "ENABLE_TESTABILITY": "YES",
-        "GCC_OPTIMIZATION_LEVEL": "0",
-        "MTL_ENABLE_DEBUG_INFO": "INCLUDE_SOURCE",
-        "ONLY_ACTIVE_ARCH": "YES",
-        "SWIFT_OPTIMIZATION_LEVEL": '"-Onone"',
-    })
-    project_release = format_settings({
-        **project_common,
-        "DEBUG_INFORMATION_FORMAT": '"dwarf-with-dsym"',
-        "MTL_ENABLE_DEBUG_INFO": "NO",
-        "VALIDATE_PRODUCT": "YES",
-    })
+    for name, pkg_key in PRODUCTS:
+        objects[xid("build-file", name)] = {"isa": "PBXBuildFile", "productRef": xid("dep", name)}
+        objects[xid("dep", name)] = {"isa": "XCSwiftPackageProductDependency", "package": xid(pkg_key), "productName": name}
 
-    # Target-only settings: BUILD_LIBRARY_FOR_DISTRIBUTION and SWIFT_VERSION 6.0
-    # apply strictly to ChatClientKit so internal SwiftPM dependencies stay static
-    # without needing library evolution themselves.
-    target_common = {
-        "ALLOW_TARGET_PLATFORM_SPECIALIZATION": "YES",
-        "APPLICATION_EXTENSION_API_ONLY": "NO",
-        "BUILD_LIBRARY_FOR_DISTRIBUTION": "YES",
-        "CODE_SIGN_STYLE": "Automatic",
-        "COMPILER_INDEX_STORE_ENABLE": "NO",
-        "COPY_PHASE_STRIP": "NO",
-        "CURRENT_PROJECT_VERSION": "1",
-        "DEFINES_MODULE": "YES",
-        "DYLIB_COMPATIBILITY_VERSION": "1",
-        "DYLIB_CURRENT_VERSION": "1",
-        "DYLIB_INSTALL_NAME_BASE": '"@rpath"',
-        "ENABLE_MODULE_VERIFIER": "NO",
-        "GENERATE_INFOPLIST_FILE": "YES",
-        "INFOPLIST_KEY_CFBundleDisplayName": "ChatClientKit",
-        "INSTALL_PATH": '"$(LOCAL_LIBRARY_DIR)/Frameworks"',
-        "IPHONEOS_DEPLOYMENT_TARGET": "17.0",
-        "LD_RUNPATH_SEARCH_PATHS": '"$(inherited) @executable_path/Frameworks @loader_path/Frameworks"',
-        '"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]"': '"$(inherited) @executable_path/../Frameworks @loader_path/Frameworks"',
-        "MACH_O_TYPE": "mh_dylib",
-        "MACOSX_DEPLOYMENT_TARGET": "14.0",
-        "MARKETING_VERSION": "1.0.0",
-        "OTHER_SWIFT_FLAGS": '"$(inherited) -Xfrontend -no-clang-module-breadcrumbs"',
-        "PRODUCT_BUNDLE_IDENTIFIER": '"wiki.qaq.ChatClientKit"',
-        "PRODUCT_MODULE_NAME": "ChatClientKit",
-        "PRODUCT_NAME": "ChatClientKit",
-        "SDKROOT": "auto",
-        "SKIP_INSTALL": "NO",
-        "STRIP_INSTALLED_PRODUCT": "YES",
-        "STRIP_STYLE": '"non-global"',
-        "SUPPORTED_PLATFORMS": '"macosx iphoneos iphonesimulator"',
-        "SUPPORTS_MACCATALYST": "YES",
-        "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
-        "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD": "NO",
-        "SWIFT_EMIT_LOC_STRINGS": "NO",
-        "SWIFT_INSTALL_OBJC_HEADER": "NO",
-        "SWIFT_SERIALIZE_DEBUGGING_OPTIONS": "NO",
-        "SWIFT_VERSION": "6.0",
-        "TARGETED_DEVICE_FAMILY": '"1,2"',
-    }
-    target_debug = format_settings({
-        **target_common,
-        "DEBUG_INFORMATION_FORMAT": "dwarf",
-        "ENABLE_TESTABILITY": "YES",
-        "ONLY_ACTIVE_ARCH": "YES",
-        "STRIP_INSTALLED_PRODUCT": "NO",
-        "SWIFT_ACTIVE_COMPILATION_CONDITIONS": '"DEBUG $(inherited)"',
-        "SWIFT_OPTIMIZATION_LEVEL": '"-Onone"',
-    })
-    target_release = format_settings({
-        **target_common,
-        "DEBUG_INFORMATION_FORMAT": '"dwarf-with-dsym"',
-        "DEPLOYMENT_POSTPROCESSING": "YES",
-        "SWIFT_COMPILATION_MODE": "wholemodule",
-        "SWIFT_OPTIMIZATION_LEVEL": '"-O"',
-        "VALIDATE_PRODUCT": "YES",
-    })
-
-    build_file_entries = "\n".join(
-        f"\t\t{build_file_ids[name]} /* {name} in Frameworks */ = {{isa = PBXBuildFile; productRef = {dep_ids[name]} /* {name} */; }};"
-        for name, _ in products
-    )
-    frameworks_phase_entries = "\n".join(
-        f"\t\t\t\t{build_file_ids[name]} /* {name} in Frameworks */,"
-        for name, _ in products
-    )
-    target_dep_entries = "\n".join(
-        f"\t\t\t\t{dep_ids[name]} /* {name} */,"
-        for name, _ in products
-    )
-    swift_pkg_dep_entries = "\n".join(
-        f"""\t\t{dep_ids[name]} /* {name} */ = {{
-\t\t\tisa = XCSwiftPackageProductDependency;
-\t\t\tpackage = {pkg_id};
-\t\t\tproductName = {name};
-\t\t}};"""
-        for name, pkg_id in products
-    )
-
-    pbx = f"""// !$*UTF8*$!
-{{
-	archiveVersion = 1;
-	classes = {{
-	}};
-	objectVersion = 77;
-	objects = {{
-
-/* Begin PBXBuildFile section */
-{build_file_entries}
-/* End PBXBuildFile section */
-
-/* Begin PBXFileReference section */
-		{product_id} /* ChatClientKit.framework */ = {{isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = ChatClientKit.framework; sourceTree = BUILT_PRODUCTS_DIR; }};
-/* End PBXFileReference section */
-
-/* Begin PBXFileSystemSynchronizedRootGroup section */
-		{sources_group_id} /* ChatClientKit */ = {{
-			isa = PBXFileSystemSynchronizedRootGroup;
-			path = "src/ChatClientKit";
-			sourceTree = "<group>";
-		}};
-/* End PBXFileSystemSynchronizedRootGroup section */
-
-/* Begin PBXFrameworksBuildPhase section */
-		{frameworks_phase_id} /* Frameworks */ = {{
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-{frameworks_phase_entries}
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		}};
-/* End PBXFrameworksBuildPhase section */
-
-/* Begin PBXGroup section */
-		{main_group_id} = {{
-			isa = PBXGroup;
-			children = (
-				{sources_group_id} /* ChatClientKit */,
-				{products_group_id} /* Products */,
-			);
-			sourceTree = "<group>";
-		}};
-		{products_group_id} /* Products */ = {{
-			isa = PBXGroup;
-			children = (
-				{product_id} /* ChatClientKit.framework */,
-			);
-			name = Products;
-			sourceTree = "<group>";
-		}};
-/* End PBXGroup section */
-
-/* Begin PBXHeadersBuildPhase section */
-		{headers_phase_id} /* Headers */ = {{
-			isa = PBXHeadersBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		}};
-/* End PBXHeadersBuildPhase section */
-
-/* Begin PBXNativeTarget section */
-		{target_id} /* ChatClientKit */ = {{
-			isa = PBXNativeTarget;
-			buildConfigurationList = {target_config_list_id} /* Build configuration list for PBXNativeTarget "ChatClientKit" */;
-			buildPhases = (
-				{headers_phase_id} /* Headers */,
-				{sources_phase_id} /* Sources */,
-				{frameworks_phase_id} /* Frameworks */,
-				{resources_phase_id} /* Resources */,
-			);
-			buildRules = (
-			);
-			dependencies = (
-			);
-			fileSystemSynchronizedGroups = (
-				{sources_group_id} /* ChatClientKit */,
-			);
-			name = ChatClientKit;
-			packageProductDependencies = (
-{target_dep_entries}
-			);
-			productName = ChatClientKit;
-			productReference = {product_id} /* ChatClientKit.framework */;
-			productType = "com.apple.product-type.framework";
-		}};
-/* End PBXNativeTarget section */
-
-/* Begin PBXProject section */
-		{project_id} /* Project object */ = {{
-			isa = PBXProject;
-			attributes = {{
-				BuildIndependentTargetsInParallel = 1;
-				LastUpgradeCheck = 2630;
-			}};
-			buildConfigurationList = {project_config_list_id} /* Build configuration list for PBXProject "ChatClientKit" */;
-			developmentRegion = en;
-			hasScannedForEncodings = 0;
-			knownRegions = (
-				en,
-				Base,
-			);
-			mainGroup = {main_group_id};
-			minimizedProjectReferenceProxies = 1;
-			packageReferences = (
-				{pkg_mlx_lm_id} /* XCLocalSwiftPackageReference "{mlx_lm_rel}" */,
-				{pkg_mlx_swift_id} /* XCRemoteSwiftPackageReference "mlx-swift" */,
-				{pkg_tokenizers_id} /* XCRemoteSwiftPackageReference "swift-tokenizers" */,
-			);
-			preferredProjectObjectVersion = 77;
-			productRefGroup = {products_group_id} /* Products */;
-			projectDirPath = "";
-			projectRoot = "";
-			targets = (
-				{target_id} /* ChatClientKit */,
-			);
-		}};
-/* End PBXProject section */
-
-/* Begin PBXResourcesBuildPhase section */
-		{resources_phase_id} /* Resources */ = {{
-			isa = PBXResourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		}};
-/* End PBXResourcesBuildPhase section */
-
-/* Begin PBXSourcesBuildPhase section */
-		{sources_phase_id} /* Sources */ = {{
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		}};
-/* End PBXSourcesBuildPhase section */
-
-/* Begin XCBuildConfiguration section */
-		{project_debug_id} /* Debug */ = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-{project_debug}
-			}};
-			name = Debug;
-		}};
-		{project_release_id} /* Release */ = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-{project_release}
-			}};
-			name = Release;
-		}};
-		{target_debug_id} /* Debug */ = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-{target_debug}
-			}};
-			name = Debug;
-		}};
-		{target_release_id} /* Release */ = {{
-			isa = XCBuildConfiguration;
-			buildSettings = {{
-{target_release}
-			}};
-			name = Release;
-		}};
-/* End XCBuildConfiguration section */
-
-/* Begin XCConfigurationList section */
-		{project_config_list_id} /* Build configuration list for PBXProject "ChatClientKit" */ = {{
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				{project_debug_id} /* Debug */,
-				{project_release_id} /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		}};
-		{target_config_list_id} /* Build configuration list for PBXNativeTarget "ChatClientKit" */ = {{
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				{target_debug_id} /* Debug */,
-				{target_release_id} /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		}};
-/* End XCConfigurationList section */
-
-/* Begin XCLocalSwiftPackageReference section */
-		{pkg_mlx_lm_id} /* XCLocalSwiftPackageReference "{mlx_lm_rel}" */ = {{
-			isa = XCLocalSwiftPackageReference;
-			relativePath = "{mlx_lm_rel}";
-		}};
-/* End XCLocalSwiftPackageReference section */
-
-/* Begin XCRemoteSwiftPackageReference section */
-		{pkg_mlx_swift_id} /* XCRemoteSwiftPackageReference "mlx-swift" */ = {{
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "{mlx_swift_repo}";
-			requirement = {{
-				kind = exactVersion;
-				version = {mlx_swift_version};
-			}};
-		}};
-		{pkg_tokenizers_id} /* XCRemoteSwiftPackageReference "swift-tokenizers" */ = {{
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "{tokenizers_repo}";
-			requirement = {{
-				kind = exactVersion;
-				version = {tokenizers_version};
-			}};
-		}};
-/* End XCRemoteSwiftPackageReference section */
-
-/* Begin XCSwiftPackageProductDependency section */
-{swift_pkg_dep_entries}
-/* End XCSwiftPackageProductDependency section */
-	}};
-	rootObject = {project_id} /* Project object */;
-}}
-"""
-
-    write_text(project_dir / "project.pbxproj", pbx)
-    write_text(
-        project_dir / "project.xcworkspace" / "contents.xcworkspacedata",
-        """<?xml version="1.0" encoding="UTF-8"?>
-<Workspace
-   version = "1.0">
-   <FileRef
-      location = "self:">
-   </FileRef>
-</Workspace>
-""",
-    )
-    write_xcode_scheme(
-        project_dir / "xcshareddata" / "xcschemes" / "ChatClientKit.xcscheme",
-        target_id,
-    )
+    pbx = {"archiveVersion": 1, "classes": {}, "objectVersion": 77, "objects": objects, "rootObject": xid("project")}
+    write_text(project_dir / "project.pbxproj", f"// !$*UTF8*$!\n{dump_pbxproj(pbx)}\n")
+    write_text(project_dir / "project.xcworkspace" / "contents.xcworkspacedata", '<?xml version="1.0" encoding="UTF-8"?>\n<Workspace version="1.0"><FileRef location="self:"/></Workspace>\n')
+    write_text(project_dir / "xcshareddata" / "xcschemes" / "ChatClientKit.xcscheme", SCHEME_TEMPLATE.format(target_id=xid("target")))
     print(f"[*] wrote {project_dir}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--mlx-swift-lm", required=True, type=Path)
     args = parser.parse_args()
 
-    root: Path = args.root.resolve()
-    mlx_swift_lm_dir: Path = args.mlx_swift_lm.resolve()
-    sources_dir = root / "Sources" / "ChatClientKit"
-    versions_file = root / "Upstream.versions"
+    root, mlx_dir = args.root.resolve(), args.mlx_swift_lm.resolve()
+    sources_dir, versions_file = root / "Sources" / "ChatClientKit", root / "Upstream.versions"
+    for ok, msg in (
+        (sources_dir.is_dir(), f"ChatClientKit sources missing: {sources_dir}"),
+        ((mlx_dir / "Package.swift").is_file(), f"mlx-swift-lm checkout missing Package.swift: {mlx_dir}"),
+        (versions_file.is_file(), f"Upstream.versions missing: {versions_file}"),
+    ):
+        if not ok:
+            raise SystemExit(f"[!] {msg}")
 
-    if not sources_dir.is_dir():
-        die(f"ChatClientKit sources missing: {sources_dir}")
-    if not (mlx_swift_lm_dir / "Package.swift").is_file():
-        die(f"mlx-swift-lm checkout missing Package.swift: {mlx_swift_lm_dir}")
-    if not versions_file.is_file():
-        die(f"Upstream.versions missing: {versions_file}")
-
-    versions = parse_upstream_versions(versions_file)
     src_dest = root / "build" / "src" / "ChatClientKit"
-    copy_chatclientkit_sources(sources_dir, src_dest)
-    write_xcode_project(root, mlx_swift_lm_dir, versions)
+    if src_dest.exists():
+        shutil.rmtree(src_dest)
+    shutil.copytree(sources_dir, src_dest)
+    write_xcode_project(root, mlx_dir, parse_upstream_versions(versions_file))
     print(f"[*] assembled ChatClientKit sources into {src_dest}")
 
 
