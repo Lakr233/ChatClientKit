@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,7 @@ class LintRepoAndCLITests(unittest.TestCase):
     def test_cli_exits_nonzero_on_violation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = make_clean_fixture(Path(tmp))
-            (root / "README.md").write_text("Run `swift test`\n", encoding="utf-8")
+            (root / "README.md").write_text("Run `CHATCLIENTKIT_USE_BINARY=1 swift test`\n", encoding="utf-8")
             proc = subprocess.run([sys.executable, str(SCRIPT_DIR / "lint.py"), "--root", str(root)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("Check 7", proc.stderr)
@@ -73,8 +74,13 @@ class Check1ManifestTemplateParityTests(LintInvariantTestBase):
         pkg.write_text(pkg.read_text(encoding="utf-8") + "\n// drifted\n", encoding="utf-8")
         self.assertHasError(lint.check_manifest_template_parity(self.root), "diverges from Package.swift.template")
 
-        self.replace_text("Package.swift", "https://github.com/Lakr233/ChatClientKit/releases/download/xcframework.577eb77a4110.1/ChatClientKit.xcframework.zip", "https://example.com/bad.zip")
-        self.replace_text("Package.swift", "34a612ea2262090c3f01f3d1382d2932353404490b7990b3a3e7173ba0b4487c", "34A612EA2262090C3F01F3D1382D2932353404490B7990B3A3E7173BA0B4487C")
+        # The release flow re-renders the pinned URL/checksum, so read them instead of hard-coding them.
+        pinned = re.search(r'url: "([^"]+)",\s*checksum: "([0-9a-f]{64})"', pkg.read_text(encoding="utf-8"))
+        self.assertIsNotNone(pinned)
+        assert pinned is not None
+        url, checksum = pinned.groups()
+        self.replace_text("Package.swift", url, "https://example.com/bad.zip")
+        self.replace_text("Package.swift", checksum, checksum.upper())
         self.replace_text("Package.swift.template", "__CHECKSUM__", "0" * 64)
         errors = lint.check_manifest_template_parity(self.root)
         self.assertHasError(errors, "Invalid binaryTarget release URL")
@@ -200,18 +206,43 @@ class Check6XCFrameworkPackagingGuardrailsTests(LintInvariantTestBase):
             self.assertHasError(errors, needle)
 
 
-class Check7CIAndDocRotHygieneTests(LintInvariantTestBase):
+class Check7SourceDefaultCIAndDocRotHygieneTests(LintInvariantTestBase):
+    LEGACY_SOURCE_DEFAULT = 'let useSource = ProcessInfo.processInfo.environment["CHATCLIENTKIT_USE_SOURCE"] == "1"\n'
+    SOURCE_DEFAULT = 'let useSource = environment["CHATCLIENTKIT_USE_SOURCE"] == "1" || environment["CHATCLIENTKIT_USE_BINARY"] != "1"\n'
+
+    def test_catches_binary_default_and_dropped_legacy_source_flag(self) -> None:
+        self.replace_text("Package.swift.template", self.SOURCE_DEFAULT, self.LEGACY_SOURCE_DEFAULT)
+        self.replace_text("Package.swift", self.SOURCE_DEFAULT, 'let useSource = environment["CHATCLIENTKIT_USE_BINARY"] != "1"\n')
+        errors = lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=True)
+        self.assertHasError(errors, "Package.swift.template `useSource` must default to source")
+        self.assertHasError(errors, "Package.swift `useSource` must still honor legacy `CHATCLIENTKIT_USE_SOURCE=1`")
+        self.assertFalse(any("Package.swift `useSource` must default to source" in e for e in errors), errors)
+
     def test_catches_ci_misconfigurations(self) -> None:
-        self.replace_text(".github/workflows/tests.yml", '      CHATCLIENTKIT_USE_SOURCE: "1"\n', "")
+        self.replace_text(".github/workflows/tests.yml", "    timeout-minutes: 30\n", '    timeout-minutes: 30\n    env:\n      CHATCLIENTKIT_USE_BINARY: "1"\n')
+        self.replace_text(".github/workflows/tests.yml", "      OPENROUTER_API_KEY:", '      CHATCLIENTKIT_USE_SOURCE: "1"\n      OPENROUTER_API_KEY:')
+        self.replace_text(".github/workflows/tests.yml", "\njobs:", '\nenv:\n  CHATCLIENTKIT_USE_BINARY: "1"\n\njobs:')
         self.replace_text(".github/workflows/tests.yml", "python3 ./Script/lint.py", "echo noop")
         errors = lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=True)
-        self.assertHasError(errors, "`unit-tests` runs `swift test` without")
+        self.assertHasError(errors, "job `unit-tests` runs `swift test` with `CHATCLIENTKIT_USE_BINARY`")
+        self.assertHasError(errors, "job `integration-tests` runs `swift test` with `CHATCLIENTKIT_USE_SOURCE`")
+        self.assertHasError(errors, "sets `CHATCLIENTKIT_USE_BINARY` at workflow level")
         self.assertHasError(errors, "must execute `python3 ./Script/lint.py`")
 
         self.replace_text(".github/workflows/tests.yml", "echo noop", "python3 ./Script/lint.py --skip-doc-rot")
         self.assertHasError(lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=True), "without `--skip-doc-rot`")
 
-    def test_catches_doc_rot_symbols_bare_swift_test_and_honors_skip_doc_rot(self) -> None:
+        (self.root / ".github" / "workflows" / "tests.yml").write_text("on: push\njobs:\n  lint:\n    steps:\n      - run: python3 ./Script/lint.py\n", encoding="utf-8")
+        self.assertHasError(lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=True), "must run `swift test`")
+
+    def test_catches_test_sh_without_binary_opt_in(self) -> None:
+        self.replace_text("Script/test.sh", "export CHATCLIENTKIT_USE_BINARY=1\n", "")
+        self.replace_text("Script/test.sh", "unset CHATCLIENTKIT_USE_SOURCE\n", "")
+        errors = lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=True)
+        self.assertHasError(errors, "Script/test.sh must `export CHATCLIENTKIT_USE_BINARY=1`")
+        self.assertHasError(errors, "Script/test.sh must `unset CHATCLIENTKIT_USE_SOURCE`")
+
+    def test_catches_doc_rot_symbols_binary_swift_test_and_honors_skip_doc_rot(self) -> None:
         cases = (
             ("chatCompletion", "let r = try await client.chatCompletion {}"),
             ("streamingChatCompletion", "let s = try await client.streamingChatCompletion {}"),
@@ -220,13 +251,16 @@ class Check7CIAndDocRotHygieneTests(LintInvariantTestBase):
             (".chatCompletionChunk", "case let .chatCompletionChunk(chunk):"),
             (".fileData", ".fileData(payload)"),
             (".jsonSchema", '.jsonSchema(name: "t")'),
-            ("bare swift test", "- Test: `swift test`"),
+            ("binary swift test", "- Test: `CHATCLIENTKIT_USE_BINARY=1 swift test`"),
+            ("exported binary swift test", "```sh\nexport CHATCLIENTKIT_USE_BINARY=1\nswift test\n```"),
         )
         for label, snippet in cases:
             with self.subTest(case=label):
                 (self.root / "README.md").write_text(f"# Readme\n\n{snippet}\n", encoding="utf-8")
                 self.assertTrue(lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=False), f"Expected Check 7 failure for {label!r}")
         self.assertEqual(lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=True), [])
+        (self.root / "README.md").write_text("# Readme\n\n- Test: `swift test`\n\n```sh\nCHATCLIENTKIT_USE_BINARY=1 swift build\nswift test\n```\n", encoding="utf-8")
+        self.assertEqual(lint.check_ci_and_doc_rot_hygiene(self.root, skip_doc_rot=False), [])
 
 
 class Check8BinaryTestsIsolationTests(LintInvariantTestBase):

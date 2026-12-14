@@ -16,7 +16,8 @@ Options:
   --skip-tests             Skip consumer verification
   -h, --help               Show this help
 Output: BinaryTarget/ChatClientKit.xcframework and build/ChatClientKit.xcframework.zip
-(Set CHATCLIENTKIT_USE_SOURCE=1 to build from source instead of the binary target.)
+(Package.swift builds from source by default. Set CHATCLIENTKIT_USE_BINARY=1 to make it use this
+ local xcframework; ./Script/test.sh does that.)
 EOF
 }
 

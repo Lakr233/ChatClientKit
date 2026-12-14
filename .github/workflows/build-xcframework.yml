@@ -69,6 +69,9 @@ jobs:
     needs: plan
     runs-on: macos-26
     timeout-minutes: 300
+    env:
+      # Package.swift builds from source by default; the package binary tests (./Script/test.sh) need the binary target.
+      CHATCLIENTKIT_USE_BINARY: "1"
     steps:
       - uses: actions/checkout@v5
         with:
