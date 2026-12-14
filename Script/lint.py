@@ -374,29 +374,38 @@ def check_xcframework_packaging_guardrails(root: Path) -> list[str]:
     return errors
 
 
-# Check 7: CI & doc-rot hygiene
+# Check 7: Source-by-default manifest, CI & doc-rot hygiene
 def check_ci_and_doc_rot_hygiene(root: Path, *, skip_doc_rot: bool = False) -> list[str]:
     errors: list[str] = []
+    for name in ("Package.swift", "Package.swift.template"):
+        if (mt := _read_text(root, name, "Check 7", errors)) is None: continue
+        expr = um.group(1) if (um := re.search(r"^\s*let\s+useSource\s*=\s*([^\n]+)$", strip_swift_comments(mt), re.MULTILINE)) else ""
+        _check(errors, re.search(r'\[\s*"CHATCLIENTKIT_USE_BINARY"\s*\]\s*!=\s*"1"', expr), f'[Check 7] {name} `useSource` must default to source and select the binary only when `CHATCLIENTKIT_USE_BINARY` is "1".')
+        _check(errors, re.search(r'\[\s*"CHATCLIENTKIT_USE_SOURCE"\s*\]\s*==\s*"1"', expr) and "||" in expr, f'[Check 7] {name} `useSource` must still honor legacy `CHATCLIENTKIT_USE_SOURCE=1` and let it win over `CHATCLIENTKIT_USE_BINARY`.')
     if (wt := _read_text(root, ".github/workflows/tests.yml", "Check 7", errors)) is not None:
-        wc, env_re = strip_shell_comments(wt), r'CHATCLIENTKIT_USE_SOURCE\s*:\s*"1"'
-        if not re.search(env_re, wc): errors.append('[Check 7] .github/workflows/tests.yml must set `CHATCLIENTKIT_USE_SOURCE: "1"`.')
-        else:
-            head, _, tail = wc.partition("\njobs:")
-            if not re.search(env_re, head):
-                for jm in re.finditer(r"^  ([A-Za-z0-9_-]+):\n((?:(?:    [^\n]*|\s*)\n)*)", tail + "\n", re.MULTILINE):
-                    if re.search(r"\bswift\s+test\b", jm.group(2)) and not re.search(env_re, jm.group(2)):
-                        errors.append(f'[Check 7] .github/workflows/tests.yml job `{jm.group(1)}` runs `swift test` without `CHATCLIENTKIT_USE_SOURCE: "1"`.')
+        wc, mode_re = strip_shell_comments(wt), re.compile(r"\bCHATCLIENTKIT_USE_(?:BINARY|SOURCE)\b")
+        head, _, tail = wc.partition("\njobs:")
+        jobs = [(jm.group(1), jm.group(2)) for jm in re.finditer(r"^  ([A-Za-z0-9_-]+):\n((?:(?:    [^\n]*|\s*)\n)*)", tail + "\n", re.MULTILINE)]
+        swift_jobs = [(n, body) for n, body in jobs if re.search(r"\bswift\s+test\b", body)]
+        _check(errors, swift_jobs, "[Check 7] .github/workflows/tests.yml must run `swift test` (source-mode unit tests).")
+        if hm := mode_re.search(head): errors.append(f"[Check 7] .github/workflows/tests.yml sets `{hm.group(0)}` at workflow level: `swift test` must run the default source mode without an override.")
+        for n, body in swift_jobs:
+            if jm := mode_re.search(body): errors.append(f"[Check 7] .github/workflows/tests.yml job `{n}` runs `swift test` with `{jm.group(0)}`: it must run the default source mode without an override.")
         if lm := re.search(r"python3\s+\./Script/lint\.py([^\n]*)", wc):
             _check(errors, "--skip-doc-rot" not in lm.group(1), "[Check 7] .github/workflows/tests.yml must run `python3 ./Script/lint.py` without `--skip-doc-rot`.")
         else: errors.append("[Check 7] .github/workflows/tests.yml must execute `python3 ./Script/lint.py`.")
+    if (tt := _read_text(root, "Script/test.sh", "Check 7", errors)) is not None:
+        tc = strip_shell_comments(tt)
+        _check(errors, re.search(r'^[ \t]*export[ \t]+CHATCLIENTKIT_USE_BINARY=(?:1|"1")[ \t]*$', tc, re.MULTILINE), "[Check 7] Script/test.sh must `export CHATCLIENTKIT_USE_BINARY=1`: the package binary tests must opt into binary mode explicitly.")
+        _check(errors, re.search(r"^[ \t]*unset[ \t]+CHATCLIENTKIT_USE_SOURCE[ \t]*$", tc, re.MULTILINE), "[Check 7] Script/test.sh must `unset CHATCLIENTKIT_USE_SOURCE`: it wins over `CHATCLIENTKIT_USE_BINARY`.")
     if skip_doc_rot or (rtxt := _read_text(root, "README.md", "Check 7", errors)) is None: return errors
     in_fence = fence_exported = False
     for lineno, line in enumerate(rtxt.splitlines(), 1):
         for sym, pat in DOC_ROT_PATTERNS: _check(errors, not pat.search(line), f"[Check 7] README.md:{lineno} references removed symbol `{sym}`.")
         if line.strip().startswith("```"): in_fence, fence_exported = not in_fence, False; continue
-        if in_fence and re.search(r"\bexport\s+CHATCLIENTKIT_USE_SOURCE=1\b", line): fence_exported = True
+        if in_fence and re.search(r"\bexport\s+CHATCLIENTKIT_USE_BINARY=1\b", line): fence_exported = True
         for m in re.finditer(r"\bswift\s+test\b", line):
-            _check(errors, re.search(r"\bCHATCLIENTKIT_USE_SOURCE=1\b", line[: m.start()]) or (in_fence and fence_exported), f"[Check 7] README.md:{lineno} invokes bare `swift test` without `CHATCLIENTKIT_USE_SOURCE=1`.")
+            _check(errors, not (re.search(r"\bCHATCLIENTKIT_USE_BINARY=1\b", line[: m.start()]) or (in_fence and fence_exported)), f"[Check 7] README.md:{lineno} runs `swift test` with `CHATCLIENTKIT_USE_BINARY=1`: documented `swift test` must use the default source mode (package binary tests: `./Script/test.sh`).")
     return errors
 
 

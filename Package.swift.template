@@ -8,7 +8,11 @@ let localXCFramework = "BinaryTarget/ChatClientKit.xcframework"
 let hasLocalXCFramework = FileManager.default.fileExists(
     atPath: packageRoot.appendingPathComponent(localXCFramework).path
 )
-let useSource = ProcessInfo.processInfo.environment["CHATCLIENTKIT_USE_SOURCE"] == "1"
+// Source build is the default. CHATCLIENTKIT_USE_BINARY=1 opts into the prebuilt XCFramework:
+// BinaryTarget/ChatClientKit.xcframework when present, otherwise the release zip below.
+// CHATCLIENTKIT_USE_SOURCE=1 is still accepted and wins when both variables are set.
+let environment = ProcessInfo.processInfo.environment
+let useSource = environment["CHATCLIENTKIT_USE_SOURCE"] == "1" || environment["CHATCLIENTKIT_USE_BINARY"] != "1"
 
 let package: Package
 if useSource {
