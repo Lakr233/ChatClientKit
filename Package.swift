@@ -68,8 +68,8 @@ if useSource {
         ? .binaryTarget(name: "ChatClientKit", path: localXCFramework)
         : .binaryTarget(
             name: "ChatClientKit",
-            url: "https://github.com/Lakr233/ChatClientKit/releases/download/xcframework.577eb77a4110.1/ChatClientKit.xcframework.zip",
-            checksum: "34a612ea2262090c3f01f3d1382d2932353404490b7990b3a3e7173ba0b4487c"
+            url: "https://github.com/Lakr233/ChatClientKit/releases/download/xcframework.dd822e60f67f.1/ChatClientKit.xcframework.zip",
+            checksum: "fec5cadda41f3360e01740928dcea463e9c4ec3138cf975f0620fdb071ef3161"
         )
 
     package = Package(
