@@ -3,8 +3,100 @@ import Foundation
 
 private struct UnsafeSendableBox<Value>: @unchecked Sendable { let value: Value }
 
+private final class CancelOnDeinit: @unchecked Sendable {
+    let workerTask: Task<Void, Never>
+    private let lock = NSLock()
+    private var armed = true
+
+    init(workerTask: Task<Void, Never>) {
+        self.workerTask = workerTask
+    }
+
+    func disarm() {
+        lock.withLock { armed = false }
+    }
+
+    deinit {
+        if lock.withLock({ armed }) {
+            workerTask.cancel()
+        }
+    }
+}
+
+private struct QueuedAsyncSequence: AsyncSequence, Sendable {
+    typealias Element = ChatResponseChunk
+
+    let stream: AsyncThrowingStream<ChatResponseChunk, Error>
+    let streamCancel: CancelOnDeinit
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var inner: AsyncThrowingStream<ChatResponseChunk, Error>.AsyncIterator
+        let iteratorCancel: CancelOnDeinit
+        var finished = false
+
+        mutating func next() async throws -> ChatResponseChunk? {
+            guard !finished else { return nil }
+            let workerTask = iteratorCancel.workerTask
+            if Task.isCancelled {
+                finished = true
+                workerTask.cancel()
+                await workerTask.value
+                return nil
+            }
+            do {
+                let nextChunk = try await withTaskCancellationHandler {
+                    try await inner.next()
+                } onCancel: {
+                    workerTask.cancel()
+                }
+                if let nextChunk, !Task.isCancelled {
+                    return nextChunk
+                }
+                finished = true
+                workerTask.cancel()
+                await workerTask.value
+                return nil
+            } catch {
+                finished = true
+                workerTask.cancel()
+                await workerTask.value
+                throw error
+            }
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        streamCancel.disarm()
+        return AsyncIterator(
+            inner: stream.makeAsyncIterator(),
+            iteratorCancel: CancelOnDeinit(workerTask: streamCancel.workerTask)
+        )
+    }
+}
+
 @available(iOS 17.0, macOS 14.0, macCatalyst 17.0, *)
 extension MLXChatClient {
+    static func makeQueuedStream(
+        queue: MLXChatClientQueue,
+        token: UUID,
+        operation: @escaping @Sendable (AsyncThrowingStream<ChatResponseChunk, Error>.Continuation) async -> Void
+    ) -> AnyAsyncSequence<ChatResponseChunk> {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: ChatResponseChunk.self)
+        let workerTask = Task(priority: .userInitiated) {
+            defer { queue.release(token: token) }
+            await operation(continuation)
+        }
+        continuation.onTermination = { @Sendable reason in
+            guard case .cancelled = reason else { return }
+            logger.debug("stream cancelled before completion for token: \(token.uuidString)")
+            workerTask.cancel()
+        }
+        return QueuedAsyncSequence(
+            stream: stream,
+            streamCancel: CancelOnDeinit(workerTask: workerTask)
+        ).eraseToAnyAsyncSequence()
+    }
+
     func streamingChatCompletionRequestExecute(body: ChatRequestBody, token: UUID) async throws -> AnyAsyncSequence<ChatResponseChunk> {
         let userInput = try userInput(body: body)
         let parameters = generateParameters(body: body)
@@ -14,71 +106,73 @@ extension MLXChatClient {
 
         // Extract tools before `perform(nonSendable:)` consumes `userInput`.
         let toolSpecs = userInput.tools
-        return try await container.perform(nonSendable: userInput) { context, lockedInput in
+        let prepared = try await container.perform(nonSendable: userInput) { context, lockedInput in
             let input = try await context.processor.prepare(input: lockedInput)
             let toolCallFormat = modelConfiguration.toolCallFormat ?? context.configuration.toolCallFormat ?? .json
-            let boxed = UnsafeSendableBox(value: (input, context))
+            return UnsafeSendableBox(value: (input, context, toolCallFormat))
+        }
+        try Task.checkCancellation()
 
-            return AsyncThrowingStream { continuation in
-                let workerTask = Task(priority: .userInitiated) {
-                    defer { MLXChatClientQueue.shared.release(token: token) }
+        let toolChoice = body.toolChoice
+        return Self.makeQueuedStream(queue: queue, token: token) { continuation in
+            let (input, context, toolCallFormat) = prepared.value
+            var toolStream = MLXToolStreamState(format: toolCallFormat, tools: toolSpecs, toolChoice: toolChoice)
+            var decoder = ChunkDecoder(context: context, input: input)
 
-                    let (input, context) = boxed.value
-                    var toolStream = MLXToolStreamState(format: toolCallFormat, tools: toolSpecs, toolChoice: body.toolChoice)
-                    var decoder = ChunkDecoder(context: context, input: input)
+            do {
+                try Task.checkCancellation()
+                let (tokenStream, generationTask) = try MLXLMCommon.generateTokensTask(input: input, parameters: parameters, context: context)
+                defer { generationTask.cancel() }
 
-                    do {
-                        let (tokenStream, generationTask) = try MLXLMCommon.generateTokensTask(input: input, parameters: parameters, context: context)
-                        defer { generationTask.cancel() }
-
-                        var generatedTokens: [Int] = []
-                        for await generation in tokenStream {
-                            if Task.isCancelled {
-                                logger.debug("cancelling current inference due to Task.isCancelled")
-                                generationTask.cancel()
-                                break
-                            }
-                            guard case let .token(token) = generation else { continue }
-                            generatedTokens.append(token)
-                            let (segments, shouldStop) = decoder.decode(tokens: generatedTokens)
-                            for chunk in toolStream.process(segments) {
-                                continuation.yield(chunk)
-                            }
-                            if shouldStop {
-                                logger.info("reached an additional terminating token")
-                                generationTask.cancel()
-                                break
-                            }
+                var generatedTokens: [Int] = []
+                await withTaskCancellationHandler {
+                    for await generation in tokenStream {
+                        if Task.isCancelled {
+                            logger.debug("cancelling current inference due to Task.isCancelled")
+                            generationTask.cancel()
+                            break
                         }
-                        await generationTask.value
-
-                        let (finalSegments, outputLength) = decoder.finalize(tokens: generatedTokens)
-                        for chunk in toolStream.process(finalSegments) {
+                        guard case let .token(token) = generation else { continue }
+                        generatedTokens.append(token)
+                        let (segments, shouldStop) = decoder.decode(tokens: generatedTokens)
+                        for chunk in toolStream.process(segments) {
                             continuation.yield(chunk)
                         }
-                        for chunk in toolStream.finish() {
-                            continuation.yield(chunk)
+                        if shouldStop {
+                            logger.info("reached an additional terminating token")
+                            generationTask.cancel()
+                            break
                         }
-
-                        logger.info("inference completed, total output length: \(outputLength)")
-                        continuation.finish()
-                    } catch is CancellationError {
-                        logger.debug("inference cancelled for token: \(token.uuidString)")
-                        continuation.finish()
-                    } catch {
-                        logger.error("inference failed: \(error.localizedDescription)")
-                        continuation.finish(throwing: error)
                     }
+                } onCancel: {
+                    generationTask.cancel()
+                }
+                await generationTask.value
+
+                if Task.isCancelled {
+                    logger.info("inference cancelled, drained after \(generatedTokens.count) tokens")
+                    continuation.finish()
+                    return
                 }
 
-                continuation.onTermination = { @Sendable reason in
-                    guard case .cancelled = reason else { return }
-                    logger.debug("stream cancelled before completion for token: \(token.uuidString)")
-                    workerTask.cancel()
-                    MLXChatClientQueue.shared.release(token: token)
+                let (finalSegments, outputLength) = decoder.finalize(tokens: generatedTokens)
+                for chunk in toolStream.process(finalSegments) {
+                    continuation.yield(chunk)
                 }
+                for chunk in toolStream.finish() {
+                    continuation.yield(chunk)
+                }
+
+                logger.info("inference completed, total output length: \(outputLength)")
+                continuation.finish()
+            } catch is CancellationError {
+                logger.info("inference cancelled for token: \(token.uuidString)")
+                continuation.finish()
+            } catch {
+                logger.error("inference failed: \(error.localizedDescription)")
+                continuation.finish(throwing: error)
             }
-        }.eraseToAnyAsyncSequence()
+        }
     }
 }
 

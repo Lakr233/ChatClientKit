@@ -8,6 +8,7 @@ public class MLXChatClient: ChatService, @unchecked Sendable {
     let modelConfiguration: ModelConfiguration
     let coordinator: MLXModelCoordinator
     let preferredKind: MLXModelKind
+    let queue: MLXChatClientQueue
 
     public let errorCollector = ErrorCollector.new()
 
@@ -15,24 +16,32 @@ public class MLXChatClient: ChatService, @unchecked Sendable {
         modelConfiguration = .init(directory: url, toolCallFormat: MLXToolCallFormatDetector.detect(in: url))
         self.preferredKind = preferredKind
         coordinator = MLXModelCoordinator.shared
+        queue = MLXChatClientQueue.shared
     }
 
-    init(url: URL, preferredKind: MLXModelKind = .llm, coordinator: MLXModelCoordinator) {
+    init(url: URL, preferredKind: MLXModelKind = .llm, coordinator: MLXModelCoordinator, queue: MLXChatClientQueue = .shared) {
         modelConfiguration = .init(directory: url, toolCallFormat: MLXToolCallFormatDetector.detect(in: url))
         self.preferredKind = preferredKind
         self.coordinator = coordinator
+        self.queue = queue
     }
 
     public func streamingChat(body: ChatRequestBody) async throws -> AnyAsyncSequence<ChatResponseChunk> {
         var resolvedBody = RequestSanitizer().sanitize(body.mergingAdjacentAssistantMessages())
         resolvedBody.stream = true
         logger.info("starting streaming chat completion request with \(resolvedBody.messages.count) messages, max tokens: \(resolvedBody.maxCompletionTokens ?? 4096)")
-        let token = MLXChatClientQueue.shared.acquire()
+        try Task.checkCancellation()
+        let token = try await queue.acquireAsync()
         do {
+            try Task.checkCancellation()
             return try await streamingChatCompletionRequestExecute(body: resolvedBody, token: token)
+        } catch is CancellationError {
+            logger.debug("streaming request cancelled before generation for token: \(token.uuidString)")
+            queue.release(token: token)
+            throw CancellationError()
         } catch {
             logger.error("streaming request failed: \(error.localizedDescription)")
-            MLXChatClientQueue.shared.release(token: token)
+            queue.release(token: token)
             throw error
         }
     }
@@ -103,25 +112,128 @@ public class MLXChatClient: ChatService, @unchecked Sendable {
 public class MLXChatClientQueue: @unchecked Sendable {
     public nonisolated static let shared = MLXChatClientQueue()
 
-    private let semaphore = DispatchSemaphore(value: 1)
+    private final class AsyncWaiter: @unchecked Sendable {
+        let id: UUID
+        var cancelled = false
+        var continuation: CheckedContinuation<UUID, Error>?
+
+        init(id: UUID) {
+            self.id = id
+        }
+    }
+
+    private enum Waiter {
+        case sync(id: UUID, semaphore: DispatchSemaphore)
+        case async(AsyncWaiter)
+
+        var id: UUID {
+            switch self {
+            case let .sync(id, _): id
+            case let .async(waiter): waiter.id
+            }
+        }
+    }
+
     private let lock = NSLock()
-    private var runningTokens: Set<UUID> = []
+    private var activeToken: UUID?
+    private var waiters: [Waiter] = []
 
     init() {}
+
+    var isBusy: Bool {
+        lock.withLock { activeToken != nil }
+    }
 
     @discardableResult
     public func acquire() -> UUID {
         let token = UUID()
         logger.debug("MLXChatClientQueue.acquire token: \(token.uuidString)")
-        semaphore.wait()
-        lock.withLock { _ = runningTokens.insert(token) }
+        let semaphore: DispatchSemaphore? = lock.withLock {
+            if activeToken == nil {
+                activeToken = token
+                return nil
+            }
+            let semaphore = DispatchSemaphore(value: 0)
+            waiters.append(.sync(id: token, semaphore: semaphore))
+            return semaphore
+        }
+        semaphore?.wait()
         return token
     }
 
+    func acquireAsync() async throws -> UUID {
+        try Task.checkCancellation()
+        let token = UUID()
+        logger.debug("MLXChatClientQueue.acquire token: \(token.uuidString)")
+
+        let acquiredImmediately = lock.withLock { () -> Bool in
+            guard activeToken == nil else { return false }
+            activeToken = token
+            return true
+        }
+        if acquiredImmediately {
+            return token
+        }
+
+        let waiter = AsyncWaiter(id: token)
+        let acquiredToken = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UUID, Error>) in
+                let action: () -> Void = lock.withLock {
+                    if waiter.cancelled || Task.isCancelled {
+                        waiter.cancelled = true
+                        return { continuation.resume(throwing: CancellationError()) }
+                    }
+                    if activeToken == nil {
+                        activeToken = token
+                        return { continuation.resume(returning: token) }
+                    }
+                    waiter.continuation = continuation
+                    waiters.append(.async(waiter))
+                    return {}
+                }
+                action()
+            }
+        } onCancel: {
+            let continuation: CheckedContinuation<UUID, Error>? = lock.withLock {
+                waiter.cancelled = true
+                if let index = waiters.firstIndex(where: { $0.id == token }) {
+                    waiters.remove(at: index)
+                }
+                let continuation = waiter.continuation
+                waiter.continuation = nil
+                return continuation
+            }
+            continuation?.resume(throwing: CancellationError())
+        }
+        if Task.isCancelled {
+            release(token: acquiredToken)
+            throw CancellationError()
+        }
+        return acquiredToken
+    }
+
     public func release(token: UUID) {
-        guard lock.withLock({ runningTokens.remove(token) != nil }) else { return }
+        let resumeAction: (() -> Void)? = lock.withLock {
+            guard activeToken == token else { return nil }
+            while !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                switch next {
+                case let .sync(nextToken, semaphore):
+                    activeToken = nextToken
+                    return { semaphore.signal() }
+                case let .async(waiter):
+                    guard !waiter.cancelled, let continuation = waiter.continuation else { continue }
+                    waiter.continuation = nil
+                    activeToken = waiter.id
+                    return { continuation.resume(returning: waiter.id) }
+                }
+            }
+            activeToken = nil
+            return {}
+        }
+        guard let resumeAction else { return }
         logger.debug("MLXChatClientQueue.release token: \(token.uuidString)")
-        semaphore.signal()
+        resumeAction()
     }
 }
 
